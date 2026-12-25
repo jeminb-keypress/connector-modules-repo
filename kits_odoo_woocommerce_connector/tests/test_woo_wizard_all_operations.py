@@ -24,6 +24,7 @@ WIZARD_OPERATIONS = [
     'import_tags',
     'import_attributes',
     'import_coupons',
+    'import_stock',
     'map_products',
     'export_shipment',
     'export_stock',
@@ -127,8 +128,8 @@ class TestWooWizardAllOperations(WooConnectorCommon):
             item[0] for item in self.env['kits.woo.sync.wizard']._fields['operation'].selection
         ]
         self.assertEqual(selection, WIZARD_OPERATIONS)
-        self.assertEqual(len(selection), 21)
-        self.assertNotIn('import_stock', selection)
+        self.assertEqual(len(selection), 22)
+        self.assertIn('import_stock', selection)
         self.assertNotIn('export_customers', selection)
         self.assertNotIn('direction', self.env['kits.woo.sync.wizard']._fields)
 
@@ -166,6 +167,7 @@ class TestWooWizardAllOperations(WooConnectorCommon):
             'import_tags': ('woo_import_tags', {}),
             'import_attributes': ('woo_import_attributes', {}),
             'import_coupons': ('woo_import_coupons', {}),
+            'import_stock': ('woo_import_inventory', {}),
             'export_shipment': ('woo_export_shipments', {}),
             'export_stock': ('woo_export_inventory', {'full': True}),
             'export_categories': ('woo_export_categories', {'category_mode': 'export'}),

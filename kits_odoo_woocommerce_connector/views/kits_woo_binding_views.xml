@@ -217,6 +217,7 @@
                 <field name="instance_id"/>
                 <field name="exists_in_store"/>
                 <field name="manage_stock"/>
+                <field name="skip_stock_sync" optional="hide"/>
                 <field name="qty_sync_rule"/>
                 <field name="sync_state" widget="badge"/>
             </list>
@@ -246,6 +247,7 @@
                             <field name="instance_id"/>
                             <field name="exists_in_store"/>
                             <field name="manage_stock"/>
+                            <field name="skip_stock_sync"/>
                             <field name="qty_sync_rule"/>
                             <field name="qty_sync_value" invisible="qty_sync_rule == 'odoo'"/>
                             <field name="store_create_date"/>

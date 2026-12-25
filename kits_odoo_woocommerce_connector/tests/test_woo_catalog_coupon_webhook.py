@@ -251,7 +251,14 @@ class TestWooCatalogAndCoupon(WooConnectorCommon):
             item[0] for item in self.env['kits.woo.sync.wizard']._fields['operation'].selection
         ]
         self.assertNotIn('inventory', operations)
-        self.assertNotIn('import_stock', operations)
+        self.assertIn('import_stock', operations)
+        wiz_stock = self.env['kits.woo.sync.wizard'].create({
+            'instance_id': self.instance.id,
+            'operation': 'import_stock',
+        })
+        stock_job_type, _name, stock_payload = wiz_stock._prepare_job()
+        self.assertEqual(stock_job_type, 'woo_import_inventory')
+        self.assertEqual(stock_payload, {})
         wiz2 = self.env['kits.woo.sync.wizard'].create({
             'instance_id': self.instance.id,
             'operation': 'import_coupons',

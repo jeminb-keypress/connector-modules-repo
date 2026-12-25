@@ -22,3 +22,5 @@ from . import test_woo_operations
 from . import test_woo_wizard_all_operations
 from . import test_woo_wp_media_credentials
 from . import test_woo_dashboard
+from . import test_woo_stock_sync
+from . import test_woo_attribute_sync

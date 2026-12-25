@@ -892,6 +892,8 @@ class KitsConnectorInstanceWebhook(models.Model):
             'woo_auto_export_products': False,
             'woo_auto_import_products': False,
             'woo_auto_export_stock': False,
+            'woo_auto_import_stock': False,
+            'woo_webhook_import_stock': False,
         })
         self._kits_log_operation(
             operation='woo_webhook_deactivate',
@@ -1225,6 +1227,46 @@ class KitsConnectorInstanceWebhook(models.Model):
         if not product.get('id'):
             return self.env._('Skipped product webhook without payload.')
 
+        ptype = (product.get('type') or 'simple').lower()
+        if ptype == 'variation':
+            if self.woo_webhook_import_stock and self._woo_get_stock_location():
+                vbind = self.env['kits.woo.variant.binding'].with_context(
+                    active_test=False,
+                )._find(self, external_id=str(product.get('id')))
+                if (
+                    vbind
+                    and vbind.active
+                    and vbind.sync_state not in ('deleted', 'deleted_local')
+                    and not vbind.skip_stock_sync
+                ):
+                    api = self._woo_api()
+                    stock_result, _vars = self._woo_apply_webhook_stock(
+                        {
+                            'id': product.get('id'),
+                            'type': 'variation',
+                            'parent_id': product.get('parent_id'),
+                            'manage_stock': product.get('manage_stock'),
+                            'stock_quantity': product.get('stock_quantity'),
+                            'date_modified': product.get('date_modified'),
+                            'date_modified_gmt': product.get('date_modified_gmt'),
+                        },
+                        api=api,
+                        job=job,
+                        variant_binding=vbind,
+                    )
+                    return self.env._(
+                        'Webhook %(topic)s processed variation stock for %(vid)s (%(note)s).',
+                        topic=topic,
+                        vid=product.get('id'),
+                        note=stock_result or 'unchanged',
+                    )
+            return self.env._(
+                'Ignored product webhook %(topic)s for %(id)s '
+                '(unknown unpublished/draft or standalone variation).',
+                topic=topic,
+                id=product.get('id'),
+            )
+
         binding = self.env['kits.woo.product.binding'].with_context(active_test=False)._find(
             self, external_id=str(product.get('id')),
         )
@@ -1243,6 +1285,16 @@ class KitsConnectorInstanceWebhook(models.Model):
                 id=product.get('id'),
             )
 
+        stock_snapshot = {
+            'id': product.get('id'),
+            'type': product.get('type'),
+            'manage_stock': product.get('manage_stock'),
+            'stock_quantity': product.get('stock_quantity'),
+            'date_modified': product.get('date_modified'),
+            'date_modified_gmt': product.get('date_modified_gmt'),
+            'variations': product.get('variations') if isinstance(product.get('variations'), list) else [],
+        }
+
         for key in (
             'stock_quantity', 'stock_status', 'manage_stock',
             'low_stock_amount', 'backorders',
@@ -1252,8 +1304,20 @@ class KitsConnectorInstanceWebhook(models.Model):
         if binding and not binding.active:
             binding.write({'active': True, 'exists_in_store': True})
 
+        api = self._woo_api()
+        stock_imported_note = ''
+        fetched_variations = None
+        if self.woo_webhook_import_stock and self._woo_get_stock_location():
+            stock_result, fetched_variations = self._woo_apply_webhook_stock(
+                stock_snapshot, api=api, job=job,
+            )
+            if stock_result:
+                stock_imported_note = f'; stock {stock_result}'
+
         try:
-            product = self._woo_prepare_product_payload_for_queue(product, self._woo_api())
+            product = self._woo_prepare_product_payload_for_queue(
+                product, api, prefetched_variations=fetched_variations,
+            )
         except Exception as exc:  # noqa: BLE001
             self._kits_log_operation(
                 operation='woo_webhook_product',
@@ -1275,6 +1339,15 @@ class KitsConnectorInstanceWebhook(models.Model):
             body_hash=payload.get('body_hash') or False,
             trigger_batch=True,
         )
+        if self.woo_webhook_import_stock:
+            return self.env._(
+                'Webhook %(topic)s queued for product %(pid)s on waiting list '
+                '(row %(row)s%(stock_note)s).',
+                topic=topic,
+                pid=product.get('id'),
+                row=row.id,
+                stock_note=stock_imported_note,
+            )
         return self.env._(
             'Webhook %(topic)s queued for product %(pid)s on waiting list '
             '(row %(row)s, stock fields ignored — Odoo remains inventory source of truth).',
@@ -1282,6 +1355,210 @@ class KitsConnectorInstanceWebhook(models.Model):
             pid=product.get('id'),
             row=row.id,
         )
+
+    def _woo_apply_webhook_stock(
+        self, stock_snapshot, *, api=None, job=None, variant_binding=None,
+    ):
+        """Opt-in real-time stock reconciliation from a product/variation webhook.
+
+        Fetches the latest stock quantity from WooCommerce API so delayed
+        deliveries and variable products (whose webhook payloads contain only
+        variation IDs) reconcile against authoritative remote stock, then
+        suppresses Odoo-originated export echoes and reuses
+        ``_woo_apply_imported_stock_for_binding``.
+
+        Returns ``(summary_note, fetched_variations_or_None)``.
+        """
+        self.ensure_one()
+        if not self.woo_webhook_import_stock:
+            return '', None
+        location = self._woo_get_stock_location()
+        if not location:
+            return '', None
+        woo_id = stock_snapshot.get('id')
+        if not woo_id:
+            return '', None
+
+        api = api or self._woo_api()
+        Binding = self.env['kits.woo.variant.binding']
+        ptype = (stock_snapshot.get('type') or 'simple').lower()
+        updated = skipped = echo_skipped = failed = 0
+        fetched_variations = None
+
+        def _reconcile_one(vbind, remote_data):
+            nonlocal updated, skipped, echo_skipped
+            if self._woo_is_odoo_stock_export_echo(vbind, remote_data):
+                echo_skipped += 1
+                return
+            outcome = self._woo_apply_imported_stock_for_binding(
+                vbind, remote_data, location=location, job=job,
+            )
+            if outcome == 'updated':
+                updated += 1
+            else:
+                skipped += 1
+
+        if ptype == 'variation':
+            vbind = variant_binding or Binding._find(self, external_id=str(woo_id))
+            if (
+                not vbind
+                or not vbind.active
+                or vbind.sync_state in ('deleted', 'deleted_local')
+                or vbind.skip_stock_sync
+            ):
+                return '', None
+            parent_id = (
+                stock_snapshot.get('parent_id')
+                or (vbind.external_data or {}).get('parent_id')
+                or (
+                    vbind.product_binding_id.external_id
+                    if vbind.product_binding_id.external_id != vbind.external_id
+                    else False
+                )
+            )
+            if not parent_id:
+                return '', None
+            try:
+                remote_var = api.get_variation(int(parent_id), int(woo_id))
+            except Exception as exc:  # noqa: BLE001
+                if self._woo_is_not_found(exc):
+                    self._kits_log_operation(
+                        operation='woo_webhook_stock',
+                        status='success',
+                        level='info',
+                        message=self.env._(
+                            'Remote WooCommerce variation %(vid)s (parent %(pid)s) '
+                            'returned 404 during webhook stock fetch; skipped.',
+                            vid=woo_id,
+                            pid=parent_id,
+                        ),
+                        job=job,
+                    )
+                    return '', None
+                self._kits_log_operation(
+                    operation='woo_webhook_stock',
+                    status='failure',
+                    level='error',
+                    message=str(exc),
+                    details=f'woo_variation_id={woo_id},woo_parent_id={parent_id}',
+                    job=job,
+                )
+                raise
+            if isinstance(remote_var, dict) and remote_var:
+                _reconcile_one(vbind, remote_var)
+        elif ptype == 'variable':
+            parent_binding = self.env['kits.woo.product.binding'].with_context(
+                active_test=False,
+            )._find(self, external_id=str(woo_id))
+            if parent_binding:
+                vbindings = Binding.search([
+                    ('instance_id', '=', self.id),
+                    ('product_binding_id', '=', parent_binding.id),
+                    ('active', '=', True),
+                    ('skip_stock_sync', '=', False),
+                    ('sync_state', 'not in', ('deleted', 'deleted_local')),
+                ])
+            else:
+                vbindings = Binding.browse()
+            if not vbindings:
+                return '', None
+            try:
+                fetched_variations = list(api.get_variations(int(woo_id)))
+            except Exception as exc:  # noqa: BLE001
+                if self._woo_is_not_found(exc):
+                    self._kits_log_operation(
+                        operation='woo_webhook_stock',
+                        status='success',
+                        level='info',
+                        message=self.env._(
+                            'Remote WooCommerce variable product %(pid)s returned 404 '
+                            'during webhook stock fetch; skipped.',
+                            pid=woo_id,
+                        ),
+                        job=job,
+                    )
+                    return '', None
+                self._kits_log_operation(
+                    operation='woo_webhook_stock',
+                    status='failure',
+                    level='error',
+                    message=str(exc),
+                    details=f'woo_product_id={woo_id}',
+                    job=job,
+                )
+                raise
+            vbind_by_ext = {str(b.external_id): b for b in vbindings}
+            for item in fetched_variations:
+                if not isinstance(item, dict) or not item.get('id'):
+                    continue
+                vbind = vbind_by_ext.get(str(item['id']))
+                if not vbind:
+                    continue
+                try:
+                    with self.env.cr.savepoint():
+                        _reconcile_one(vbind, item)
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    _logger.exception(
+                        'WooCommerce webhook stock update failed for variation %s / product %s',
+                        vbind.external_id, vbind.product_id.id,
+                    )
+                    self._kits_log_operation(
+                        operation='woo_webhook_stock',
+                        status='failure',
+                        level='error',
+                        message=str(exc),
+                        details=f'product.product,{vbind.product_id.id}',
+                        job=job,
+                    )
+        else:
+            vbind = Binding._find(self, external_id=str(woo_id))
+            if (
+                not vbind
+                or not vbind.active
+                or vbind.sync_state in ('deleted', 'deleted_local')
+                or vbind.skip_stock_sync
+            ):
+                return '', None
+            try:
+                remote_prod = api.get_product(int(woo_id))
+            except Exception as exc:  # noqa: BLE001
+                if self._woo_is_not_found(exc):
+                    self._kits_log_operation(
+                        operation='woo_webhook_stock',
+                        status='success',
+                        level='info',
+                        message=self.env._(
+                            'Remote WooCommerce product %(pid)s returned 404 '
+                            'during webhook stock fetch; skipped.',
+                            pid=woo_id,
+                        ),
+                        job=job,
+                    )
+                    return '', None
+                self._kits_log_operation(
+                    operation='woo_webhook_stock',
+                    status='failure',
+                    level='error',
+                    message=str(exc),
+                    details=f'woo_product_id={woo_id}',
+                    job=job,
+                )
+                raise
+            if isinstance(remote_prod, dict) and remote_prod:
+                _reconcile_one(vbind, remote_prod)
+
+        if updated:
+            self.woo_last_stock_import = fields.Datetime.now()
+
+        parts = []
+        if updated or skipped or failed:
+            parts.append(f'updated={updated}, skipped={skipped}')
+            if failed:
+                parts.append(f'failed={failed}')
+        if echo_skipped:
+            parts.append(f'echo_skipped={echo_skipped}')
+        return ', '.join(parts), fetched_variations
 
     def _woo_process_order_webhook(self, job=None):
         self.ensure_one()

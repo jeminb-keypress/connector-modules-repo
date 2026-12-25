@@ -6,7 +6,9 @@ as the sole source of truth. Native product.category / product.tag are not creat
 updated, or bound by these workflows.
 """
 
+import json
 import logging
+import re
 
 from odoo import fields, models
 from odoo.exceptions import UserError, ValidationError
@@ -61,6 +63,48 @@ class KitsConnectorInstanceCatalog(models.Model):
     # Categories (hierarchical) — connector-side only
     # -------------------------------------------------------------------------
 
+    @staticmethod
+    def _woo_sort_remote_categories(records):
+        """Order remote categories topologically (ancestors before descendants)."""
+        by_id = {}
+        for rec in records:
+            if isinstance(rec, dict) and rec.get('id') is not None:
+                try:
+                    by_id[int(rec['id'])] = rec
+                except (TypeError, ValueError):
+                    continue
+
+        depth_cache = {}
+
+        def _depth(rec):
+            raw_id = rec.get('id')
+            try:
+                rid = int(raw_id)
+            except (TypeError, ValueError):
+                return 0
+            if rid in depth_cache:
+                return depth_cache[rid]
+            depth = 0
+            seen = {rid}
+            parent = rec.get('parent') or 0
+            while parent:
+                try:
+                    pid = int(parent)
+                except (TypeError, ValueError):
+                    break
+                if pid in seen or pid not in by_id:
+                    break
+                seen.add(pid)
+                depth += 1
+                parent = by_id[pid].get('parent') or 0
+            depth_cache[rid] = depth
+            return depth
+
+        return sorted(
+            records,
+            key=lambda r: (_depth(r), r.get('parent') or 0, r.get('id') or 0),
+        )
+
     def _woo_import_categories(self, job=None):
         self.ensure_one()
         api = self._woo_api()
@@ -81,12 +125,10 @@ class KitsConnectorInstanceCatalog(models.Model):
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
                     errors.append(f'Category {cid}: {exc}')
-            records.sort(key=lambda r: (r.get('parent') or 0, r.get('id') or 0))
-            category_iter = records
+            category_iter = self._woo_sort_remote_categories(records)
         else:
             records = list(api.get_categories(orderby='id', order='asc'))
-            records.sort(key=lambda r: (r.get('parent') or 0, r.get('id') or 0))
-            category_iter = records
+            category_iter = self._woo_sort_remote_categories(records)
 
         for woo_cat in category_iter:
             try:
@@ -114,8 +156,11 @@ class KitsConnectorInstanceCatalog(models.Model):
             summary = f'{summary}\n' + '\n'.join(errors[:20])
         return summary
 
-    def _woo_resolve_local_category(self, *, woo_id, slug=False):
-        """Find local category by external id, else pending slug (never steal another ID)."""
+    def _woo_resolve_local_category(self, *, woo_id, slug=False, name=False, parent_id=None):
+        """Find local category by external id, else pending slug, else pending name+parent.
+
+        Never steals a local record that already owns a different external_id.
+        """
         from odoo.addons.kits_odoo_woocommerce_connector.models.kits_woo_catalog import (
             _kits_norm_external_id,
         )
@@ -126,15 +171,18 @@ class KitsConnectorInstanceCatalog(models.Model):
         by_id = Category._find(self, external_id=ext)
         if by_id:
             return by_id
-        if not slug:
-            return Category.browse()
-        by_slug = Category._find(self, slug=slug)
-        if not by_slug:
-            return Category.browse()
-        slug_ext = _kits_norm_external_id(by_slug.external_id)
-        # Only link when the slug row is still pending (or already this remote id).
-        if not slug_ext or slug_ext == ext:
-            return by_slug
+        if slug:
+            by_slug = Category._find(self, slug=slug)
+            if by_slug:
+                slug_ext = _kits_norm_external_id(by_slug.external_id)
+                if not slug_ext or slug_ext == ext:
+                    return by_slug
+        if name:
+            by_name = Category._find(self, name=name, parent_id=parent_id)
+            if by_name:
+                name_ext = _kits_norm_external_id(by_name.external_id)
+                if not name_ext or name_ext == ext:
+                    return by_name
         return Category.browse()
 
     def _woo_import_one_category(self, woo_cat):
@@ -176,8 +224,14 @@ class KitsConnectorInstanceCatalog(models.Model):
             display = 'default'
 
         slug = (woo_cat.get('slug') or '').strip() or False
+        resolved_parent_id = (
+            (parent_woo.id if parent_woo else False)
+            if (has_parent_key or parent_woo) else None
+        )
         WooCategory = self.env['kits.woo.category'].with_context(kits_woo_skip_catalog_dirty=True)
-        woo_rec = self._woo_resolve_local_category(woo_id=woo_id, slug=slug)
+        woo_rec = self._woo_resolve_local_category(
+            woo_id=woo_id, slug=slug, name=name, parent_id=resolved_parent_id,
+        )
         woo_vals = {
             'instance_id': self.id,
             'company_id': self.company_id.id,
@@ -202,8 +256,10 @@ class KitsConnectorInstanceCatalog(models.Model):
         try:
             WooCategory.create(woo_vals)
         except ValidationError:
-            # Concurrent/idempotent: another row already owns this external id.
-            existing = WooCategory._find(self, external_id=woo_id)
+            # Concurrent/idempotent: another row already owns this external id or pending match.
+            existing = self._woo_resolve_local_category(
+                woo_id=woo_id, slug=slug, name=name, parent_id=resolved_parent_id,
+            )
             if not existing:
                 raise
             self._woo_write_catalog_vals(existing, woo_vals)
@@ -255,6 +311,7 @@ class KitsConnectorInstanceCatalog(models.Model):
 
     def _woo_export_selected_categories(self, categories, job=None, mode=None):
         self.ensure_one()
+        self._woo_with_catalog_store_lock()
         api = self._woo_api()
         categories = categories.exists().filtered(lambda c: c.instance_id == self)
         # Parent-first: expand missing parents, then sort by parent_path
@@ -311,8 +368,103 @@ class KitsConnectorInstanceCatalog(models.Model):
                 current = current.parent_id
         return needed.sorted(key=lambda c: (c.parent_path or '', c.id))
 
+    @staticmethod
+    def _woo_parse_term_exists_error(exc):
+        """Return (is_term_exists, resource_id) from a WooCommerce create_category error."""
+        details = getattr(exc, 'details', None)
+        body = None
+        if isinstance(details, dict):
+            body = details
+        elif isinstance(details, str) and details.strip():
+            try:
+                body = json.loads(details)
+            except (TypeError, ValueError):
+                body = None
+        if isinstance(body, dict) and body.get('code') == 'term_exists':
+            data = body.get('data') or {}
+            return True, data.get('resource_id') if isinstance(data, dict) else False
+        combined = f'{exc} {details or ""}'
+        if 'term_exists' in combined:
+            return True, False
+        return False, False
+
+    def _woo_reconcile_existing_remote_category(self, category, api, parent_woo_id, exc):
+        """Reconcile a pending local category when Woo reports ``term_exists``.
+
+        Matches remote category by resource_id (Woo ID) first, then slug, then
+        ``(name, parent)``. Never steals an external_id owned by another local
+        category on this store. Returns True only when safely reconciled.
+        """
+        from odoo.addons.kits_odoo_woocommerce_connector.models.kits_woo_catalog import (
+            _kits_norm_external_id,
+            _kits_norm_key,
+        )
+        is_dup, resource_id = self._woo_parse_term_exists_error(exc)
+        if not is_dup:
+            return False
+
+        remote = None
+        res_ext = _kits_norm_external_id(resource_id)
+        if res_ext and res_ext.isdigit():
+            try:
+                candidate = api.get_category(int(res_ext))
+                if isinstance(candidate, dict) and _kits_norm_external_id(candidate.get('id')):
+                    remote = candidate
+            except Exception:  # noqa: BLE001
+                remote = None
+            if not remote:
+                remote = {'id': int(res_ext)}
+
+        if not remote and category.slug:
+            slug_key = _kits_norm_key(category.slug)
+            try:
+                for row in api.get_categories(slug=category.slug):
+                    if isinstance(row, dict) and _kits_norm_key(row.get('slug')) == slug_key:
+                        remote = row
+                        break
+            except Exception:  # noqa: BLE001
+                remote = None
+
+        if not remote:
+            name_key = _kits_norm_key(category.name)
+            try:
+                for row in api.get_categories(search=category.name):
+                    if not isinstance(row, dict):
+                        continue
+                    if (
+                        _kits_norm_key(row.get('name')) == name_key
+                        and int(row.get('parent') or 0) == int(parent_woo_id or 0)
+                    ):
+                        remote = row
+                        break
+            except Exception:  # noqa: BLE001
+                remote = None
+
+        remote_id = _kits_norm_external_id(remote.get('id')) if isinstance(remote, dict) else False
+        if not remote_id:
+            return False
+
+        Category = self.env['kits.woo.category']
+        owner = Category._find(self, external_id=remote_id)
+        if owner and owner.id != category.id:
+            return False
+
+        self._woo_write_catalog_vals(category, {
+            'external_id': remote_id,
+            'slug': (remote.get('slug') or '').strip() or category.slug,
+            'sync_state': 'synced',
+            'sync_error': False,
+            'exists_in_store': True,
+            'active': True,
+            'sync_date': fields.Datetime.now(),
+        })
+        return True
+
     def _woo_export_one_woo_category(self, category, api=None, mode=None, exported_ids=None):
         self.ensure_one()
+        from odoo.addons.kits_odoo_woocommerce_connector.models.kits_woo_catalog import (
+            _kits_norm_external_id,
+        )
         api = api or self._woo_api()
         exported_ids = exported_ids if exported_ids is not None else set()
         category.ensure_one()
@@ -326,15 +478,14 @@ class KitsConnectorInstanceCatalog(models.Model):
 
         # Parents first
         if category.parent_id and category.parent_id.id not in exported_ids:
-            if not (category.parent_id.external_id or '').strip() or (
-                category.parent_id.sync_state in ('not_synced', 'error')
-            ):
+            parent_ext_now = _kits_norm_external_id(category.parent_id.external_id)
+            if not parent_ext_now or category.parent_id.sync_state in ('not_synced', 'error'):
                 parent_result = self._woo_export_one_woo_category(
                     category.parent_id, api, mode=None, exported_ids=exported_ids,
                 )
-                if parent_result == 'skipped' and not (
-                    category.parent_id.external_id or ''
-                ).strip():
+                if parent_result == 'skipped' and not _kits_norm_external_id(
+                    category.parent_id.external_id
+                ):
                     raise UserError(self.env._(
                         'Cannot export "%(child)s" because parent "%(parent)s" '
                         'could not be exported.',
@@ -343,7 +494,8 @@ class KitsConnectorInstanceCatalog(models.Model):
                     ))
             exported_ids.add(category.parent_id.id)
 
-        linked = bool((category.external_id or '').strip())
+        ext_id = _kits_norm_external_id(category.external_id)
+        linked = bool(ext_id)
         if mode == 'export' and linked and category.sync_state == 'synced':
             exported_ids.add(category.id)
             return 'skipped'
@@ -353,14 +505,12 @@ class KitsConnectorInstanceCatalog(models.Model):
         if linked and category.sync_state == 'synced' and mode is None:
             # Selected export of unchanged exported records: skip
             if category.id not in (exported_ids or set()) and mode is None:
-                # Still allow explicit selected export of synced? Spec: unchanged should not be
-                # unnecessarily updated. Skip.
                 exported_ids.add(category.id)
                 return 'skipped'
 
         parent_woo_id = 0
         if category.parent_id:
-            parent_ext = (category.parent_id.external_id or '').strip()
+            parent_ext = _kits_norm_external_id(category.parent_id.external_id)
             if not parent_ext:
                 raise UserError(self.env._(
                     'Cannot export "%(child)s": parent "%(parent)s" has no WooCommerce ID.',
@@ -380,42 +530,57 @@ class KitsConnectorInstanceCatalog(models.Model):
         if category.description:
             payload['description'] = category.description
 
-        try:
-            if linked:
-                if mode == 'export':
-                    exported_ids.add(category.id)
-                    return 'skipped'
-                remote = api.update_category(int(category.external_id), payload)
-                new_id = remote.get('id') or category.external_id
-                category.with_context(kits_woo_skip_catalog_dirty=True).write({
-                    'external_id': str(new_id),
-                    'sync_state': 'synced',
-                    'sync_error': False,
-                    'exists_in_store': True,
-                    'active': True,
-                    'sync_date': fields.Datetime.now(),
-                })
-                exported_ids.add(category.id)
-                return 'updated'
-            if mode == 'update':
+        if linked:
+            if mode == 'export':
                 exported_ids.add(category.id)
                 return 'skipped'
-            remote = api.create_category(payload)
-            if not remote.get('id'):
+            remote = api.update_category(int(ext_id), payload)
+            remote_id = (
+                _kits_norm_external_id(remote.get('id'))
+                if isinstance(remote, dict) else False
+            )
+            if not remote_id:
                 raise UserError(self.env._('WooCommerce did not return a category id.'))
-            category.with_context(kits_woo_skip_catalog_dirty=True).write({
-                'external_id': str(remote['id']),
+            self._woo_write_catalog_vals(category, {
+                'external_id': remote_id,
+                'slug': (remote.get('slug') or '').strip() or category.slug,
                 'sync_state': 'synced',
                 'sync_error': False,
                 'exists_in_store': True,
                 'active': True,
                 'sync_date': fields.Datetime.now(),
-                'slug': remote.get('slug') or category.slug,
             })
             exported_ids.add(category.id)
-            return 'created'
-        except Exception:
+            return 'updated'
+        if mode == 'update':
+            exported_ids.add(category.id)
+            return 'skipped'
+        try:
+            remote = api.create_category(payload)
+        except Exception as exc:  # noqa: BLE001
+            if self._woo_reconcile_existing_remote_category(
+                category, api, parent_woo_id, exc,
+            ):
+                exported_ids.add(category.id)
+                return 'updated'
             raise
+        remote_id = (
+            _kits_norm_external_id(remote.get('id'))
+            if isinstance(remote, dict) else False
+        )
+        if not remote_id:
+            raise UserError(self.env._('WooCommerce did not return a category id.'))
+        self._woo_write_catalog_vals(category, {
+            'external_id': remote_id,
+            'sync_state': 'synced',
+            'sync_error': False,
+            'exists_in_store': True,
+            'active': True,
+            'sync_date': fields.Datetime.now(),
+            'slug': (remote.get('slug') or '').strip() or category.slug,
+        })
+        exported_ids.add(category.id)
+        return 'created'
 
     # -------------------------------------------------------------------------
     # Tags — connector-side only
@@ -748,7 +913,10 @@ class KitsConnectorInstanceCatalog(models.Model):
             if attribute.name != name:
                 attribute.name = name
         else:
-            attribute = Attribute.search([('name', '=', name)], limit=1)
+            attribute = (
+                Attribute.search([('name', '=', name)], limit=1)
+                or Attribute.search([('name', '=ilike', name)], limit=1)
+            )
             if not attribute:
                 attribute = Attribute.create({
                     'name': name,
@@ -769,7 +937,10 @@ class KitsConnectorInstanceCatalog(models.Model):
             display = 'select'
 
         WooAttribute = self.env['kits.woo.attribute']
-        woo_attr_rec = WooAttribute._find(self, external_id=woo_id)
+        woo_attr_rec = (
+            WooAttribute._find(self, external_id=woo_id)
+            or WooAttribute._find(self, odoo_attribute_id=attribute.id)
+        )
         attr_vals = {
             'instance_id': self.id,
             'company_id': self.company_id.id,
@@ -830,10 +1001,16 @@ class KitsConnectorInstanceCatalog(models.Model):
                 existing.name = name
             pav = existing
         else:
-            pav = Pav.search([
-                ('attribute_id', '=', attribute.id),
-                ('name', '=', name),
-            ], limit=1)
+            pav = (
+                Pav.search([
+                    ('attribute_id', '=', attribute.id),
+                    ('name', '=', name),
+                ], limit=1)
+                or Pav.search([
+                    ('attribute_id', '=', attribute.id),
+                    ('name', '=ilike', name),
+                ], limit=1)
+            )
             if not pav:
                 pav = Pav.create({'attribute_id': attribute.id, 'name': name})
         self._woo_bind('product.attribute.value', pav.id, external_id, external_data={
@@ -843,8 +1020,9 @@ class KitsConnectorInstanceCatalog(models.Model):
         })
 
         WooTerm = self.env['kits.woo.attribute.term']
-        woo_term = WooTerm._find(
-            self, attribute=woo_attribute, external_id=term_id,
+        woo_term = (
+            WooTerm._find(self, attribute=woo_attribute, external_id=term_id)
+            or WooTerm._find(self, attribute=woo_attribute, odoo_attribute_value_id=pav.id)
         )
         term_vals = {
             'instance_id': self.id,
@@ -865,3 +1043,321 @@ class KitsConnectorInstanceCatalog(models.Model):
             return 'updated'
         WooTerm.create(term_vals)
         return 'created'
+
+    # -------------------------------------------------------------------------
+    # Global Attribute & Term Export / Reconciliation (Select Mode)
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _woo_normalize_attribute_slug(raw):
+        text = (raw or '').strip().lower()
+        if text.startswith('pa_'):
+            text = text[3:]
+        text = re.sub(r'[^a-z0-9_-]+', '-', text).strip('-')
+        return text
+
+    @staticmethod
+    def _woo_extract_error_resource_id(exc):
+        """Parse WooCommerce JSON error payload for data.resource_id (e.g. term_exists)."""
+        details = getattr(exc, 'details', None) or str(exc) or ''
+        if not isinstance(details, str):
+            return False
+        start = details.find('{')
+        if start == -1:
+            return False
+        try:
+            parsed = json.loads(details[start:])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        data = parsed.get('data') or {}
+        if isinstance(data, dict) and data.get('resource_id'):
+            return str(data['resource_id'])
+        return False
+
+    def _woo_upsert_global_attribute_mapping(self, odoo_attribute, remote):
+        """Persist store-specific kits.woo.attribute + kits.connector.binding."""
+        self.ensure_one()
+        woo_id = str(remote['id'])
+        name = (remote.get('name') or odoo_attribute.name or '').strip()
+        order_by = (remote.get('order_by') or 'menu_order').lower()
+        if order_by not in ('menu_order', 'name', 'name_num', 'id'):
+            order_by = 'menu_order'
+        display = (remote.get('type') or 'select').lower()
+        if display not in ('select', 'color', 'button', 'image'):
+            display = 'select'
+
+        self._woo_bind('product.attribute', odoo_attribute.id, woo_id, external_data={
+            'slug': remote.get('slug') or False,
+            'name': name,
+        })
+        WooAttribute = self.env['kits.woo.attribute']
+        woo_attr = (
+            WooAttribute._find(self, external_id=woo_id)
+            or WooAttribute._find(self, odoo_attribute_id=odoo_attribute.id)
+        )
+        vals = {
+            'instance_id': self.id,
+            'company_id': self.company_id.id,
+            'external_id': woo_id,
+            'name': name,
+            'slug': remote.get('slug') or False,
+            'display_type': display,
+            'order_by': order_by,
+            'has_archives': bool(remote.get('has_archives')),
+            'odoo_attribute_id': odoo_attribute.id,
+            'active': True,
+            'exists_in_store': True,
+            'sync_state': 'synced',
+            'sync_error': False,
+            'sync_date': fields.Datetime.now(),
+        }
+        if woo_attr:
+            woo_attr.write(vals)
+            return woo_attr
+        return WooAttribute.create(vals)
+
+    def _woo_ensure_global_attribute_for_export(
+        self, odoo_attribute, api=None, *, remote_cache=None, job=None,
+    ):
+        """Ensure an Odoo product.attribute is mapped to a global WooCommerce attribute.
+
+        Store-isolated. Reuses existing local mapping or matching remote global
+        attribute before creating a new global attribute on WooCommerce.
+        """
+        self.ensure_one()
+        WooAttribute = self.env['kits.woo.attribute']
+        existing = WooAttribute._find(self, odoo_attribute_id=odoo_attribute.id)
+        if (
+            existing
+            and existing.active
+            and existing.sync_state != 'deleted'
+            and str(existing.external_id or '').isdigit()
+        ):
+            return existing
+
+        # Fallback: existing kits.connector.binding for this store + attribute
+        binding = self._woo_record_binding(
+            'product.attribute', odoo_record_id=odoo_attribute.id,
+        )
+        if (
+            binding
+            and binding.active
+            and binding.sync_state != 'deleted'
+            and str(binding.external_id or '').isdigit()
+        ):
+            return self._woo_upsert_global_attribute_mapping(odoo_attribute, {
+                'id': int(binding.external_id),
+                'name': odoo_attribute.name,
+                'slug': (binding.external_data or {}).get('slug') or False,
+            })
+
+        api = api or self._woo_api()
+        target_name = (odoo_attribute.name or '').strip()
+        target_name_cf = target_name.casefold()
+        target_slug = self._woo_normalize_attribute_slug(target_name)
+
+        def _load_remote_attrs(force=False):
+            if remote_cache is not None and not force and 'items' in remote_cache:
+                return remote_cache['items']
+            items = [
+                item for item in (api.get_attributes() or [])
+                if isinstance(item, dict) and item.get('id')
+            ]
+            if remote_cache is not None:
+                remote_cache['items'] = items
+            return items
+
+        def _match_remote(items):
+            for item in items:
+                ext = str(item['id'])
+                owner = WooAttribute._find(self, external_id=ext)
+                if owner and owner.odoo_attribute_id != odoo_attribute:
+                    continue
+                item_name = (item.get('name') or '').strip().casefold()
+                item_slug = self._woo_normalize_attribute_slug(item.get('slug'))
+                if item_name == target_name_cf or (target_slug and item_slug == target_slug):
+                    return item
+            return None
+
+        remote_match = _match_remote(_load_remote_attrs())
+        if remote_match:
+            return self._woo_upsert_global_attribute_mapping(odoo_attribute, remote_match)
+
+        payload = {
+            'name': target_name,
+            'type': 'select',
+            'order_by': 'menu_order',
+            'has_archives': False,
+        }
+        try:
+            created = api.create_attribute(payload)
+        except Exception as exc:  # noqa: BLE001
+            # Reconcile if WooCommerce reports the attribute/slug already exists.
+            reconciled = None
+            try:
+                reconciled = _match_remote(_load_remote_attrs(force=True))
+            except Exception:  # noqa: BLE001
+                reconciled = None
+            if reconciled:
+                return self._woo_upsert_global_attribute_mapping(odoo_attribute, reconciled)
+            self._kits_log_operation(
+                operation='woo_export_attributes',
+                status='failure',
+                level='error',
+                message=str(exc),
+                details=f'product.attribute,{odoo_attribute.id}',
+                job=job,
+            )
+            raise
+
+        if not isinstance(created, dict) or not created.get('id'):
+            raise UserError(self.env._(
+                'WooCommerce did not return an ID when creating global attribute "%(name)s".',
+                name=target_name,
+            ))
+        if remote_cache is not None and 'items' in remote_cache:
+            remote_cache['items'].append(created)
+        return self._woo_upsert_global_attribute_mapping(odoo_attribute, created)
+
+    def _woo_upsert_global_attribute_term_mapping(self, woo_attribute, odoo_value, remote):
+        """Persist store-specific kits.woo.attribute.term + composite binding."""
+        self.ensure_one()
+        woo_attr_id = str(woo_attribute.external_id)
+        term_id = str(remote['id'])
+        name = (remote.get('name') or odoo_value.name or '').strip()
+        composite_id = f'{woo_attr_id}:{term_id}'
+
+        self._woo_bind('product.attribute.value', odoo_value.id, composite_id, external_data={
+            'attribute_id': int(woo_attr_id),
+            'term_id': int(term_id) if term_id.isdigit() else term_id,
+            'name': name,
+        })
+        WooTerm = self.env['kits.woo.attribute.term']
+        woo_term = (
+            WooTerm._find(self, attribute=woo_attribute, external_id=term_id)
+            or WooTerm._find(
+                self, attribute=woo_attribute, odoo_attribute_value_id=odoo_value.id,
+            )
+        )
+        vals = {
+            'instance_id': self.id,
+            'company_id': self.company_id.id,
+            'attribute_id': woo_attribute.id,
+            'external_id': term_id,
+            'name': name,
+            'slug': remote.get('slug') or False,
+            'odoo_attribute_value_id': odoo_value.id,
+            'active': True,
+            'exists_in_store': True,
+            'sync_state': 'synced',
+            'sync_error': False,
+            'sync_date': fields.Datetime.now(),
+        }
+        if woo_term:
+            woo_term.write(vals)
+            return woo_term
+        return WooTerm.create(vals)
+
+    def _woo_ensure_global_attribute_terms_for_export(
+        self, woo_attribute, odoo_values, api=None, *, remote_terms_cache=None, job=None,
+    ):
+        """Synchronize/reconcile global WooCommerce terms for an exported attribute.
+
+        Reuses existing local or remote terms without creating duplicates.
+        Isolates individual term API failures so valid sibling terms still sync.
+        """
+        self.ensure_one()
+        if not odoo_values:
+            return self.env['kits.woo.attribute.term']
+        woo_attr_id = int(woo_attribute.external_id)
+        WooTerm = self.env['kits.woo.attribute.term']
+        api = api or self._woo_api()
+        cache = remote_terms_cache if remote_terms_cache is not None else {}
+
+        def _load_remote_terms(force=False):
+            if not force and woo_attr_id in cache:
+                return cache[woo_attr_id]
+            items = [
+                item for item in (api.get_attribute_terms(woo_attr_id) or [])
+                if isinstance(item, dict) and item.get('id')
+            ]
+            cache[woo_attr_id] = items
+            return items
+
+        def _match_remote_term(items, val):
+            target_cf = (val.name or '').strip().casefold()
+            target_slug = self._woo_normalize_attribute_slug(val.name)
+            for item in items:
+                ext = str(item['id'])
+                owner = WooTerm._find(self, attribute=woo_attribute, external_id=ext)
+                if owner and owner.odoo_attribute_value_id != val:
+                    continue
+                item_name = (item.get('name') or '').strip().casefold()
+                item_slug = self._woo_normalize_attribute_slug(item.get('slug'))
+                if item_name == target_cf or (target_slug and item_slug == target_slug):
+                    return item
+            return None
+
+        synced = self.env['kits.woo.attribute.term']
+        for val in odoo_values:
+            existing = WooTerm._find(
+                self, attribute=woo_attribute, odoo_attribute_value_id=val.id,
+            )
+            if (
+                existing
+                and existing.active
+                and existing.sync_state != 'deleted'
+                and str(existing.external_id or '').isdigit()
+            ):
+                synced |= existing
+                continue
+
+            try:
+                remote_terms = _load_remote_terms()
+                matched = _match_remote_term(remote_terms, val)
+                if matched:
+                    synced |= self._woo_upsert_global_attribute_term_mapping(
+                        woo_attribute, val, matched,
+                    )
+                    continue
+
+                try:
+                    created = api.create_attribute_term(woo_attr_id, {'name': val.name})
+                except Exception as exc:  # noqa: BLE001
+                    resource_id = self._woo_extract_error_resource_id(exc)
+                    reconciled = None
+                    if resource_id:
+                        reconciled = {'id': resource_id, 'name': val.name}
+                    else:
+                        try:
+                            reconciled = _match_remote_term(_load_remote_terms(force=True), val)
+                        except Exception:  # noqa: BLE001
+                            reconciled = None
+                    if reconciled:
+                        synced |= self._woo_upsert_global_attribute_term_mapping(
+                            woo_attribute, val, reconciled,
+                        )
+                        continue
+                    raise
+
+                if isinstance(created, dict) and created.get('id'):
+                    cache.setdefault(woo_attr_id, []).append(created)
+                    synced |= self._woo_upsert_global_attribute_term_mapping(
+                        woo_attribute, val, created,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _logger.exception(
+                    'WooCommerce attribute term export failed for attr %s value %s on instance %s',
+                    woo_attr_id, val.id, self.id,
+                )
+                self._kits_log_operation(
+                    operation='woo_export_attributes',
+                    status='failure',
+                    level='error',
+                    message=str(exc),
+                    details=f'product.attribute.value,{val.id}',
+                    job=job,
+                )
+        return synced

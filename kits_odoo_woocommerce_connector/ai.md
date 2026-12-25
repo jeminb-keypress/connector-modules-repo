@@ -8,7 +8,7 @@
 
 Odoo 20 WooCommerce connector that syncs products, customers (import-only), sales orders, coupons, and inventory for one or more WooCommerce stores. Built as a **separate** addon under `custome/20.0/kits_odoo_woocommerce_connector` (sibling of the base connector — not nested inside it).
 
-**Current version:** `20.0.1.29.0`. Depends on base `20.0.1.10.1` (Common Connector Library).
+**Current version:** `20.0.1.32.0`. Depends on base `20.0.1.10.1` (Common Connector Library).
 
 Owns concrete **`kits.woo.instance`** (connection UI, credentials, store settings). The base module has no instance model or connection menu.
 
@@ -57,7 +57,8 @@ kits_odoo_woocommerce_connector
 | `woo_export_customers` | _(removed)_ | Legacy job type raises; customer export not supported |
 | `woo_process_customer_waiting` | `_run_woo_process_customer_waiting` | Drain pending + retryable failed waiting rows (≤50/batch) |
 | `woo_import_orders` | `_run_woo_import_orders` | Woo → confirmed sale orders |
-| `woo_export_inventory` | `_run_woo_export_inventory` | Odoo free qty → Woo stock |
+| `woo_export_inventory` | `_run_woo_export_inventory` | Odoo stock (`free_qty` default or `qty_available`, location-scoped) → Woo stock |
+| `woo_import_inventory` | `_run_woo_import_inventory` | Woo stock → Odoo `stock.quant` inventory reconciliation (auto-apply default or draft review, loop-safe) |
 | `woo_webhook_customer` | `_run_woo_webhook_customer` | HMAC customer webhook → waiting list (create/update process in-job; delete immediate) |
 | `woo_import_categories` | `_run_woo_import_categories` | Hierarchical category import |
 | `woo_export_categories` | `_run_woo_export_categories` | Category export |
@@ -125,7 +126,7 @@ There is no generic Bindings **menu**. The store form still has a base **Binding
 
 | Path | Responsibility |
 |------|----------------|
-| `__manifest__.py` | Version `20.0.1.23.0`. Depends: base connector, sale_management, sale_stock, stock, website_sale, delivery, payment, account |
+| `__manifest__.py` | Version `20.0.1.30.0`. Depends: base connector, sale_management, sale_stock, stock, website_sale, delivery, payment, account |
 | `models/kits_woo_catalog.py` | Connector-owned `kits.woo.category` / `tag` / `attribute` / `attribute.term` |
 | `models/kits_woo_coupon_waiting.py` | Coupon waiting queue (import + create/update webhooks) |
 | `views/kits_woo_catalog_views.xml` | List/form/search for catalog models + product/variant catalog actions |
@@ -293,9 +294,11 @@ CSV and xlsx. The header needs a WooCommerce product id (`woo_id` or `woo_produc
 7. Multi-store: one Odoo template can have **one binding per store** (different Woo product ids)
 8. Optional job `payload.update_groups`: `basic_details` (name/descriptions/sku/cats/tags), `price`, `images`, `status`, `inventory`, `attributes`. Omit for full export. Publish/unpublish actions send status only.
 
-### Category/tag resolution (`20.0.1.29.0`)
-- Matching (same store only): Woo external id → pending slug (never overwrite a different row that already owns that id) → create. `_kits_norm_external_id` rejects `False`/`None`/`null` strings. Import create catches unique conflicts and updates the owner.
-- Product notes may assign **pending** same-store cats/tags; export prep pushes **only assigned** (+ parents). Cross-store and deleted assignments stay rejected.
+### Category/tag resolution (`20.0.1.30.0`)
+- Matching (same store only): Woo external id → pending slug → pending `(name, parent_id)` (never overwrite a different row that already owns that id). `_kits_norm_external_id` rejects `False`/`None`/`null` strings. Import sorts remote categories topologically (ancestors before descendants) and catches unique conflicts to update the owner.
+- Product export (`basic_details`): when a product's store note has no `woo_category_ids` yet, its native `categ_id` chain is mapped to store-local `kits.woo.category` rows and attached (including pending rows), then catalog prep reconciles existing remote categories and exports missing assigned categories (+ ancestors, parent-first). Multiple assigned categories and multi-level hierarchies are supported. Unrelated pending catalog records stay untouched.
+- Duplicate handling on export: `_woo_export_selected_categories` acquires the store row lock (`FOR UPDATE`), and `_woo_export_one_woo_category` reconciles WooCommerce `term_exists` conflicts safely (by `resource_id`, then `slug`, then `(name, parent)`) without stealing another category's ID or masking real API errors.
+- Uniqueness: category `slug` is unique store-wide (`instance_id`); category `name` is unique per `(instance_id, parent_id)` so distinct branches may share leaf names.
 - Waiting/webhook/order product paths reuse ensure helpers (no full catalog pull per row). Bulk product import still runs `_woo_sync_catalog_prerequisites` first.
 
 ### Store-specific product presentation (`20.0.1.26.0`)
@@ -358,9 +361,9 @@ Export Shipment Information sets the WooCommerce order status to `completed` whe
 - Local create allowed without external id (`export_status=Not yet exported`).
 - Edit of exported fields marks `Update Required` (no API call on save).
 - **Export Selected** (list action) + Operations wizard export/update; category export is parent-first.
-- Product bindings assign only **exported** same-store `woo_category_ids` / `woo_tag_ids` (domain + constraints; no quick-create).
+- Product bindings assign same-store `woo_category_ids` / `woo_tag_ids` (pending allowed; cross-store and deleted rejected; no quick-create). On product export (`basic_details`), empty `woo_category_ids` auto-maps the product's native `categ_id` chain into store-local `kits.woo.category` rows and reconciles/exports them parent-first.
 - Product export builds Woo `categories` / `tags` from those M2Ms’ external IDs only.
-- Duplicate name/slug validation is case-insensitive and store-scoped.
+- Duplicate slug validation is case-insensitive and store-scoped; category name uniqueness is case-insensitive per `(instance_id, parent_id)` (tag names remain store-scoped).
 
 **Attributes / terms:** Sync-job import only (`woo_import_attributes`). **No waiting list / no webhooks** (Woo has no attribute topics). Match connector record + optional native attribute/value by name; per-term failures are logged without aborting siblings. Variable product import binds attributes when Woo payloads include attribute ids.
 
@@ -385,8 +388,8 @@ Export Shipment Information sets the WooCommerce order status to `completed` whe
 | `product.template` | `kits.woo.product.binding` | Woo product id | Store title and descriptions stay here. One binding per store. |
 | `product.product` | `kits.woo.variant.binding` | Woo product id (simple) or variation id | Belongs to its product binding. Unique per store and external id, and per store and variant. |
 | `res.partner` | `kits.woo.customer.binding` | Woo customer id | Partner, store, and external id only. One binding per store and partner. |
-| `product.category` | `kits.connector.binding` | Woo category id | Generic binding. Also linked on the product binding. |
-| `product.tag` / attributes | `kits.connector.binding` | Woo ids | Generic binding. |
+| `kits.woo.category` | `kits.woo.category` | Woo category id | Store-specific connector model (`external_id`, `parent_id`, optional `odoo_category_id`). Linked on product bindings via `woo_category_ids`. |
+| `kits.woo.tag` / `kits.woo.attribute` | `kits.woo.tag` / `kits.woo.attribute` / `kits.woo.attribute.term` | Woo ids | Store-specific connector models. |
 | `sale.order` | `kits.connector.binding` | Woo order id | Idempotency key. `sale.order.woo_order_id` is a stored copy. |
 | `kits.woo.coupon` / refunds | `kits.connector.binding` | Woo ids | Generic binding. |
 
@@ -432,7 +435,7 @@ Export Shipment Information sets the WooCommerce order status to `completed` whe
 | Category and coupon export / update | **Done**. Separate create and update modes. |
 | Per-instance sync status | **Done** on product, variant, and customer bindings (`sync_state`). Orders, coupons, categories, tags, attributes, and refunds still use the generic binding. |
 | Bindings / logs / retries | **Done**. Logs and jobs use the base models through WooCommerce menus. Customer, product, and variant bindings have their own menus. |
-| Mocked TransactionCase tests (`kits_woo`) | **Done** (0 failed, 0 errors of **242** tests on `odoo-20`, 2026-11-16; includes assigned-only / safe upsert `20.0.1.29.0`) |
+| Mocked TransactionCase tests (`kits_woo`) | **Done** (0 failed, 0 errors of **250** tests on `odoo-20`, 2026-12-21; includes Emipro-like category workflow `20.0.1.30.0`) |
 | Live Woo E2E (products/customers/orders/images) | **Done** (see `LIVE_TEST_REPORT.md`) |
 | Realtime push on every Odoo write | **Not in scope** (marks Not Synced; export via job/action) |
 | Product gallery videos | **Not in scope** |
@@ -446,7 +449,7 @@ Export Shipment Information sets the WooCommerce order status to `completed` whe
 | Configurable Woo → Odoo tax maps | **Done** (`kits.woo.tax.map`; fallback modes documented) |
 | Coupon product/category restrictions via bindings | **Done** (unmapped IDs block unsafe export) |
 | Multi-DB webhook allowlist | **Done** (`kits_woo.webhook_db_allowlist` + `get_str`) |
-| Woo → Odoo stock import | **Not in scope** (Odoo is stock source of truth) |
+| Woo → Odoo stock import | **Done** (`woo_import_inventory`, `import_stock` wizard op; reconciles via `stock.quant`, loop-safe, auto/webhook import off by default) |
 
 ---
 
@@ -1924,3 +1927,134 @@ Implemented the required catalog architecture: seven Product menus open connecto
 **Migration:** `migrations/20.0.1.29.0/post-migrate.py`
 
 **Files:** `models/kits_woo_catalog.py`, `models/kits_connector_instance_catalog.py`, `models/kits_connector_instance_product.py`, `tests/test_woo_catalog_auto_sync.py`, migration, `__manifest__.py`, `ai.md`.
+
+### 2026-12-21 — `20.0.1.30.0` Emipro-like category workflow
+
+**What changed**
+- `models/kits_connector_instance_product.py` — `_woo_prepare_product_binding_for_store(..., assign_pending_native_category=False)` + `_woo_category_chain_assignable` + `_woo_export_products`: during product export (when `update_groups` includes `basic_details`), empty `binding.woo_category_ids` auto-maps native `template.categ_id` chains into store-local `kits.woo.category` rows and attaches the leaf (including pending rows) so catalog prep reconciles or creates all ancestors parent-first and sends Woo category IDs on export. Unrelated pending catalog rows stay untouched; price/image/inventory/status-only exports still skip catalog prep.
+- `models/kits_woo_catalog.py` — `_kits_assert_unique_name_slug`: keeps `slug` unique store-wide and scopes `kits.woo.category` name uniqueness to `(instance_id, parent_id)` so distinct branches may share leaf names (tags stay store-wide unique). `KitsWooCategory._find`: added optional `name` + `parent_id` lookup (preferring pending rows; avoids guessing across multiple branches when `parent_id` is unknown).
+- `models/kits_connector_instance_catalog.py` — `_woo_sort_remote_categories` for topological parent-before-child import across arbitrary depth; `_woo_resolve_local_category` matches `external_id` → pending `slug` → pending `(name, parent_id)` without stealing another row's ID; `_woo_export_selected_categories` acquires store lock (`_woo_with_catalog_store_lock`); `_woo_export_one_woo_category` normalizes IDs via `_kits_norm_external_id`, persists `slug` on update/create, validates response dict + `id`, and reconciles WooCommerce `term_exists` conflicts via `_woo_reconcile_existing_remote_category` (`resource_id` → `slug` → `(name, parent)`, refusing to steal IDs owned by another local row).
+- `tests/common.py` — default `create_category` stub only when a test has not configured `create_category`.
+- `tests/test_woo_catalog_auto_sync.py` — 8 new tests covering 3-level native category auto-mapping + repeated export reuse, remote-existing-unmapped reconciliation without slug, multiple assigned categories (mapped + missing), shared leaf names under different parents, `term_exists` reconciliation + non-steal guard, multi-store isolation, and out-of-order 3-level topological import.
+
+**Validation**
+- `py_compile` on all modified Python files: **Passed**.
+- DB `odoo-20`, `-u kits_odoo_woocommerce_connector --test-tags=kits_woo --stop-after-init`: **0 failed, 0 error(s) of 250 tests** (308 stats tests, 39.64s).
+- Base connector (`kits_odoo_base_connector`) unchanged; base `ai.md` unchanged.
+
+**Remaining limitations**
+- Live Odoo process (`odoo20-woo` on port 2099) needs a restart/upgrade to load `20.0.1.30.0` Python changes.
+- Updating a product's native `categ_id` after `binding.woo_category_ids` is already populated does not overwrite the explicit store-note categories (Store Note remains the per-store override).
+
+**Files:** `models/kits_woo_catalog.py`, `models/kits_connector_instance_catalog.py`, `models/kits_connector_instance_product.py`, `tests/common.py`, `tests/test_woo_catalog_auto_sync.py`, `__manifest__.py`, `ai.md`.
+
+### 2026-12-21 — `20.0.1.31.0` Stock synchronization hardening & WooCommerce → Odoo stock import
+
+**What changed**
+- `models/kits_connector_instance.py` — Added per-store stock settings: `woo_stock_location_id` (optional internal location overriding `warehouse_id.lot_stock_id`), `woo_stock_field` (`free_qty` default / `qty_available`), `woo_allow_negative_stock` (default `False`), `woo_auto_import_stock` (default `False`), `woo_validate_stock_adjustment` (default `True`), `woo_webhook_import_stock` (default `False`), and `woo_last_stock_import`. Added `_woo_get_stock_location()`, `action_woo_import_inventory()`, and scheduled `woo_import_inventory` enqueue in `_cron_woo_schedule_jobs()` (deduplicated, disabled by default).
+- `models/kits_woo_product_binding.py` — Added explicit `skip_stock_sync` opt-out (default `False`) on `kits.woo.variant.binding` so legacy bindings with `manage_stock=False` continue exporting stock as before; updated `_woo_export_quantity(free_qty, *, allow_negative=False)` to clamp negative quantities to `0` by default.
+- `models/kits_connector_instance_inventory.py` — Hardened `_woo_export_inventory`: location-scoped quantity reads (`location=location.id, warehouse_id=False`), location-scoped `stock_from` move filtering, configurable `woo_stock_field`, negative clamping, non-storable & `skip_stock_sync` skipping, simple + variation handling, partial API failure isolation. Implemented `_woo_import_inventory` and `_woo_apply_imported_stock_for_binding`: reconciles target location actual quantity (`qty_available`) to WooCommerce `stock_quantity` via Odoo 20 `stock.quant` (`inventory_mode=True` + `action_apply_inventory()` when `woo_validate_stock_adjustment=True`, or draft `inventory_quantity` when `False`), skips unchanged quantities via `uom_id.compare(...) == 0` (preventing duplicate adjustments on retries/repeats), skips `manage_stock=False` / `stock_quantity is None`, handles simple products and variable variations, and runs with `kits_woo_skip_stock_export=True` to prevent export loops.
+- `models/stock_move.py` — Added `kits_woo_skip_stock_export` loop-prevention guard in `_action_done` and filtered `_woo_schedule_inventory_export_for_moves` by each store's `_woo_get_stock_location()` hierarchy (`parent_path`) so moves in Warehouse B never trigger exports for Store A.
+- `models/kits_connector_instance_product.py` — `_woo_export_variations` sets `manage_stock` from `bool(template.is_storable)` rather than hardcoded `True`.
+- `models/kits_connector_instance_webhook.py` — Added opt-in `_woo_apply_webhook_stock` gated by `woo_webhook_import_stock` (default `False`, keeping ordinary product webhooks stock-free by default) and disabled `woo_auto_import_stock` / `woo_webhook_import_stock` on store deactivation.
+- `models/kits_connector_sync_job.py`, `wizard/kits_woo_sync_wizard.py`, `views/kits_connector_instance_views.xml`, `views/kits_woo_binding_views.xml` — Added `_run_woo_import_inventory`, wizard `import_stock` operation, Stock Synchronization store settings group, `woo_last_stock_import` status field, and `skip_stock_sync` on variant binding views.
+- `tests/test_woo_stock_sync.py`, `tests/__init__.py`, `tests/test_woo_wizard_all_operations.py`, `tests/test_woo_catalog_coupon_webhook.py` — Added 15 comprehensive stock synchronization tests and updated wizard operation assertions for `import_stock`.
+
+**Validation**
+- `py_compile` on all modified Python files: **Passed**.
+- DB `odoo-20`, `-u kits_odoo_woocommerce_connector --test-tags=kits_woo --stop-after-init`: **0 failed, 0 error(s) of 265 tests** (`325` stats tests, `44.82s`, `29949` queries).
+- Base connector (`kits_odoo_base_connector`) and its `ai.md` remained untouched.
+
+**Remaining limitations**
+- Lot/serial-tracked products (`tracking != 'none'`) are not automatically assigned lot numbers on WooCommerce stock import because WooCommerce has no lot/serial field; untracked quants are reconciled.
+- `odoo20-woo` has been upgraded to `20.0.1.31.0` and live stock export was verified against `http://localhost/wordpress`; restart any previously running debug server on port `2099` if it was started before the upgrade.
+
+**Files:** `models/kits_connector_instance.py`, `models/kits_connector_instance_inventory.py`, `models/kits_connector_instance_product.py`, `models/kits_connector_instance_webhook.py`, `models/kits_connector_sync_job.py`, `models/kits_woo_product_binding.py`, `models/stock_move.py`, `wizard/kits_woo_sync_wizard.py`, `views/kits_connector_instance_views.xml`, `views/kits_woo_binding_views.xml`, `tests/__init__.py`, `tests/test_woo_stock_sync.py`, `tests/test_woo_wizard_all_operations.py`, `tests/test_woo_catalog_coupon_webhook.py`, `__manifest__.py`, `ai.md`.
+
+### 2026-12-22 — `20.0.1.32.0` Emipro-aligned Product Attribute Flow (Select/Text Mode, Variation Flags, Import Reconciliation)
+
+**Product Attribute functionality**
+- **Instance-level Attribute Export Type (`woo_attribute_type`):** Added store-scoped selection on `kits.woo.instance` (under **WooCommerce Settings → Product & Catalog**):
+  - **Select mode (`select`):** Creates or reuses global WooCommerce attributes (`POST /products/attributes`) and synchronizes/reconciles global terms (`POST /products/attributes/{id}/terms`) per store, persisting `kits.woo.attribute`, `kits.woo.attribute.term`, `kits.connector.binding` (`product.attribute`), and composite `kits.connector.binding` (`product.attribute.value` with `"{woo_attr_id}:{term_id}"`). Includes global attribute `id` in both parent product `payload['attributes']` and variation `payload['attributes']`. Reuses existing local or remote mappings (matching case-insensitive `name` / normalized `slug` and reconciling `term_exists` conflicts via `data.resource_id`) without creating duplicates.
+  - **Text mode (`text`, default):** Exports attributes as product-specific custom attributes (no global attribute `id`, no global attribute/term API calls), preserving existing Kits behaviour for existing stores.
+- **Variation flag (`create_variant`):** `_woo_attribute_creates_variants(attribute)` derives WooCommerce `variation` from `product.attribute.create_variant != 'no_variant'` (`always` / `dynamic` → `variation: True`; `no_variant` → `variation: False`). Both variable products (mixed variation + `no_variant` attributes) and simple products with `no_variant` attributes export visible attributes without creating unwanted variations.
+- **Attribute & term import (preserved & hardened):** `_woo_import_one_attribute` and `_woo_import_one_attribute_term` keep paginated import, metadata updates (`slug`, `display_type`, `order_by`, `has_archives`), and per-term error isolation, and now add case-insensitive (`=ilike`) matching fallback and `odoo_attribute_id` / `odoo_attribute_value_id` lookup fallback to prevent duplicate attributes/values.
+- **Variable product import & reconciliation:** `_woo_import_one_product` now reconciles existing variable templates (`_woo_template_needs_attribute_reconcile` + `_woo_import_variable_product(..., existing_template=True)`) when WooCommerce introduces new option values or a new variation attribute, merging values non-destructively via `Command.link` instead of overwriting with `Command.set`. Variant linking checks SKU and existing `kits.woo.variant.binding`, and restricts the single-variant fallback to `ptype != 'variable'` so invalid variation combinations fail safely instead of linking to the wrong variant.
+
+**Technical implementation**
+- `models/kits_connector_instance.py` — Added `woo_attribute_type` (`select` / `text`, default `text`).
+- `views/kits_connector_instance_views.xml` — Exposed `woo_attribute_type` in the **Product & Catalog** settings group.
+- `models/kits_woo_catalog.py` — Extended `KitsWooAttribute._find` (`slug`, `odoo_attribute_id`) and `KitsWooAttributeTerm._find` (`odoo_attribute_value_id`) while keeping all lookups store-isolated.
+- `models/kits_connector_instance_catalog.py` — Hardened `_woo_import_one_attribute` / `_woo_import_one_attribute_term`; added `_woo_normalize_attribute_slug`, `_woo_extract_error_resource_id`, `_woo_upsert_global_attribute_mapping`, `_woo_ensure_global_attribute_for_export`, `_woo_upsert_global_attribute_term_mapping`, and `_woo_ensure_global_attribute_terms_for_export` (with per-term error isolation and `kits.connector.log` failure logging).
+- `models/kits_connector_instance_product.py` — Updated `_woo_import_one_product`, `_woo_template_needs_attribute_reconcile`, `_woo_import_variable_product`, `_woo_assign_created_variant_skus`, `_woo_build_product_export_payload`, `_woo_attribute_creates_variants`, `_woo_export_attribute_payload`, and `_woo_export_variations`.
+- `__manifest__.py` — Bumped version to `20.0.1.32.0`.
+
+**Testing**
+- Added `tests/test_woo_attribute_sync.py` (registered in `tests/__init__.py`) with 8 test methods covering Text mode, Select mode creation & reuse, remote attribute reuse & `term_exists` conflict reconciliation, `create_variant` variation flags on simple & variable products, multi-store isolation, variable product import reconciliation (new option, new attribute, case-insensitive matching, repeated imports), invalid combination rejection, metadata import, and partial term API failure isolation.
+- Executed `py_compile` on all modified Python files: **Passed (exit code 0)**.
+- Executed full regression suite without module upgrade (`odoo-20`, installed version `20.0.1.32.0`):
+  `/home/keypress/workspace1/venv/bin/python3 /home/keypress/workspace1/odoo/odoo20/odoo-bin -c /home/keypress/workspace1/conf/odoo20.conf -d odoo-20 --http-port=2199 --test-tags=kits_woo --stop-after-init`
+- Actual result: **Exit code `0` — 0 failed, 0 error(s) of 273 tests when loading database 'odoo-20'** (`335` stats tests, `48.42s`, `32150` queries). Targeted `TestWooAttributeSync` run (`--test-tags=/kits_odoo_woocommerce_connector:TestWooAttributeSync`): **Exit code `0` — 0 failed, 0 error(s) of 8 tests** (`10` stats tests, `2.72s`, `2171` queries). Read-only rollback payload probe verified all 7 Odoo → WooCommerce export scenarios (existing global attr reuse, existing term reuse + missing-only term create, parent & variation global IDs, multi-store isolation, `term_exists` conflict + 500 error isolation without mapping corruption, repeated export with 0 duplicate creates, and `no_variant` with `visible=True, variation=False` excluded from variations). All runs used mocked WooCommerce APIs; live WooCommerce API verification for `20.0.1.32.0` was not executed because `odoo20-woo` is still installed at `20.0.1.31.0`.
+- **QA coverage gaps identified:**
+  - No automated test for `create_variant='dynamic'` (both with 0 variants and with generated variants).
+  - No automated test for `api.create_attribute` failure/conflict reconciliation fallback (slug-in-use retry) or non-recoverable `create_attribute` error logging.
+  - No automated test for multi-page attribute/term pagination (`get_attributes` / `get_attribute_terms` across >1 page).
+  - No automated test for variable product import when WooCommerce regenerates ALL variation IDs and SKUs after adding a 2+ value attribute while keeping the same parent Woo product ID.
+  - No automated test for switching a store from Select mode back to Text mode when `kits.woo.attribute` mappings already exist.
+- **QA issues discovered (not yet fixed):**
+  1. **Duplicate template created when WooCommerce regenerates all variation IDs & SKUs on an existing variable product** (`models/kits_connector_instance_product.py`, `_woo_import_one_product`): `matched_template` is resolved only from `_woo_match_import_variant(row)` and does not fall back to `kits.woo.product.binding._find(self, external_id=woo_id)`. When WooCommerce keeps the same parent `woo_id` (e.g. `9900`) but replaces all variation IDs and SKUs (e.g. after adding a 2-value attribute), `_woo_import_one_product` returns `'created'` and creates a duplicate `product.template` instead of reconciling the existing template.
+  2. **Contradictory `type='simple'` + `variation=True` payload for `create_variant='dynamic'` with 0 generated variants** (`models/kits_connector_instance_product.py`, `_woo_build_product_export_payload` / `_woo_export_attribute_payload`): when a template has a `dynamic` attribute and 0 generated variants, `_woo_template_is_variable` returns `False` (`type='simple'`) while `_woo_attribute_creates_variants` returns `True` (`variation=True`).
+
+**Regression & compatibility**
+- `woo_attribute_type` defaults to `'text'` so existing stores keep product-specific custom attribute export until opted into `'select'`.
+- Existing product import/export, category sync, tag sync, stock sync, variation sync, and multi-store isolation were preserved and verified via the full `273`-test regression suite.
+- `kits_odoo_base_connector` and `kits_odoo_base_connector/ai.md` were not modified.
+
+**Known limitations**
+- Global attributes and terms are exported/reconciled automatically during product export in Select mode; there is no separate standalone "Export Attributes" wizard operation.
+- Non-variation WooCommerce attributes (`variation=False`) are exported from Odoo `no_variant` attributes, but are not auto-created as `no_variant` lines during WooCommerce → Odoo variable product import.
+- Existing `odoo20-woo` dev DB needs `-u kits_odoo_woocommerce_connector` (and server restart if running) to load `20.0.1.32.0`.
+
+**Files:** `models/kits_connector_instance.py`, `models/kits_woo_catalog.py`, `models/kits_connector_instance_catalog.py`, `models/kits_connector_instance_product.py`, `views/kits_connector_instance_views.xml`, `tests/__init__.py`, `tests/test_woo_attribute_sync.py`, `__manifest__.py`, `ai.md`.
+
+### 2026-12-25 — Real-Time Bidirectional Stock Synchronization Hardening (`20.0.1.32.0`)
+
+**Audit findings (existing vs gaps)**
+- **Already implemented & preserved untouched:**
+  - Odoo stock change detection (`models/stock_move.py`: `_action_done` → `_woo_schedule_inventory_export_for_moves`) scoped to each store's `_woo_get_stock_location()` (`woo_stock_location_id` or `warehouse_id.lot_stock_id`), guarded by `kits_woo_skip_stock_export`.
+  - Targeted, deduplicated `woo_export_inventory` sync job creation/execution (`_woo_enqueue_inventory_export`, `_woo_export_inventory`), manual wizard (`export_stock`, `import_stock`), and scheduled cron (`_cron_woo_schedule_jobs`).
+  - Odoo 20 `stock.quant` stock reconciliation (`_woo_apply_imported_stock_for_binding`, `_woo_import_inventory`) with `uom.compare(...) == 0` no-op skip, auto-apply vs draft mode, `manage_stock=False`/`None` skip, negative clamping, and `kits_woo_skip_stock_export=True`.
+  - Webhook HTTP controller (`controllers/woo_webhook.py`), per-store `kits.woo.webhook` records, HMAC-SHA256 signature verification, `delivery_id` / `body_hash` deduplication, pending job superseding, and `kits.connector.sync.job` automatic retries/logging (`kits_odoo_base_connector` untouched).
+- **Gaps fixed:**
+  1. Variable product `product.updated` webhooks send `variations` as integer IDs (`[801, 802]`), not dicts; `_woo_apply_webhook_stock` previously skipped all non-dict items so variable product stock never updated via webhook.
+  2. Standalone variation webhooks (`type == 'variation'`) were rejected by `_woo_product_webhook_is_eligible` even when a store `kits.woo.variant.binding` existed and `woo_webhook_import_stock=True`.
+  3. `_woo_apply_webhook_stock` read raw webhook payload stock instead of fetching authoritative latest stock from WooCommerce API (vulnerable to delayed/out-of-order deliveries and lacking API failure retry propagation).
+  4. `_woo_export_inventory` discarded WooCommerce PUT responses and stored no echo-suppression metadata, allowing echoed `product.updated` webhooks to corrupt Odoo on-hand quantities when `woo_stock_field='free_qty'` has reserved stock or when `fixed`/`percentage` rules apply.
+
+**Newly implemented functionality & final bidirectional flow**
+- **Odoo → WooCommerce:** Completed stock moves in a store's configured location enqueue/merge `woo_export_inventory`. `_woo_export_inventory` pushes stock via `update_product` / `update_variation`, captures the API response, and stores `last_exported_stock_qty`, `last_exported_stock_at`, and `last_exported_remote_modified` on `kits.woo.variant.binding.external_data`.
+- **WooCommerce → Odoo (real-time webhook):** Signed `product.updated` / `product.created` webhooks arrive at `/kits_woo/webhook/<instance_id>/products`, pass HMAC/store/topic/dedupe checks, and enqueue `woo_webhook_product`. When `woo_webhook_import_stock=True`:
+  - Resolves store-specific `kits.woo.variant.binding` rows first (skipping unmapped/deleted/`skip_stock_sync` products with zero API calls).
+  - Fetches authoritative latest stock from WooCommerce (`api.get_product` for simple products, `api.get_variations` once for variable parents — reused by `_woo_prepare_product_payload_for_queue` via `prefetched_variations` — and `api.get_variation` for standalone `type == 'variation'` webhooks without queueing a standalone variation onto `kits.woo.product.waiting`).
+  - Suppresses Odoo-originated export echoes via `_woo_is_odoo_stock_export_echo` (comparing `date_modified_gmt`/`date_modified <= last_exported_remote_modified`, with a 60s matching-quantity fallback window when timestamps are absent) while letting genuine WooCommerce changes reconcile normally.
+  - Reuses `_woo_apply_imported_stock_for_binding` (updating the store's configured location with `kits_woo_skip_stock_export=True`, skipping unchanged quantities, clearing echo markers on genuine updates, and updating `woo_last_stock_import`).
+  - Handles 404 responses safely and logs + re-raises transient API errors so `kits.connector.sync.job` retries with backoff.
+
+**Changed files & methods**
+- `services/woo_api.py` — Added `WooCommerceAPI.get_variation(product_id, variation_id)`.
+- `models/kits_connector_instance_inventory.py` — Added `_WOO_STOCK_EXPORT_ECHO_WINDOW_SECONDS`; updated `_woo_export_inventory` to capture PUT responses and store export echo metadata; updated `_woo_apply_imported_stock_for_binding` to clear export echo markers on genuine import; added `_woo_is_odoo_stock_export_echo`.
+- `models/kits_connector_instance_product.py` — Added optional `prefetched_variations=None` kwarg to `_woo_prepare_product_payload_for_queue` to avoid duplicate variation fetches on variable product webhooks.
+- `models/kits_connector_instance_webhook.py` — Updated `_woo_process_product_webhook` (standalone variation stock handling + variation fetch reuse) and `_woo_apply_webhook_stock` (binding-first lookup, live API fetch for simple/variable/variation, echo suppression, savepoint isolation, 404 skip + transient failure retry propagation, `woo_last_stock_import` update).
+- `tests/test_woo_stock_sync.py` — Updated `test_12` for live `api.get_product` fetch; added `test_16`–`test_20` and `TestWooStockWebhookHttp` covering simple/variable/variation webhooks, delayed payload fresh fetch, Odoo export echo loop prevention + genuine Woo change, missing bindings, multi-store/location isolation, API failure retries/404, invalid HTTP signatures, and duplicate deliveries.
+
+**Tests executed & actual results**
+- `py_compile` on all 5 modified Python files: **Passed (exit code 0)**.
+- Focused stock suite on `odoo-20` (`--test-tags=/kits_odoo_woocommerce_connector:TestWooStockSync,/kits_odoo_woocommerce_connector:TestWooStockWebhookHttp`): **Exit code `0` — `0 failed, 0 error(s) of 21 tests`** (`25` stats tests, `8.45s`, `6782` queries).
+- Full regression suite on `odoo-20` (`--test-tags=kits_woo`): **Exit code `0` — `0 failed, 0 error(s) of 279 tests`** (`343` stats tests, `50.46s`, `34185` queries).
+- `kits_odoo_base_connector` and `__manifest__.py` were not modified.
+
+**Remaining limitations**
+- Real-time stock sync requires per-store opt-in flags to be enabled (`woo_auto_export_stock=True` for Odoo → Woo, and `woo_webhook_product_enabled=True` + `woo_webhook_import_stock=True` for Woo → Odoo) plus a publicly reachable Odoo webhook URL and active job-processing cron (`ir_cron_kits_connector_process_jobs`, default 5-minute interval; lower interval if sub-minute async job latency is desired).
+- Lot/serial-tracked products (`tracking != 'none'`) remain unreconciled by lot because WooCommerce has no lot/serial field.
+- Changes were verified via automated tests with mocked WooCommerce APIs on `odoo-20`; any running Odoo server (e.g., on `odoo20-woo`) must be restarted to load the updated Python code.
+

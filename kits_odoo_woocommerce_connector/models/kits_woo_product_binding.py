@@ -323,6 +323,12 @@ class KitsWooVariantBinding(models.Model):
     sale_price = fields.Char(string='Sale Price')
     product_url = fields.Char(string='Product Page URL')
     manage_stock = fields.Boolean(string='Manage Stock')
+    skip_stock_sync = fields.Boolean(
+        string='Disable Stock Sync',
+        default=False,
+        help='Explicitly exclude this variant from WooCommerce stock export and import '
+             'on this store without affecting existing bindings.',
+    )
     qty_sync_rule = fields.Selection(
         selection=[
             ('odoo', 'Odoo quantity'),
@@ -419,7 +425,7 @@ class KitsWooVariantBinding(models.Model):
         self.ensure_one()
         return self.product_id.exists()
 
-    def _woo_export_quantity(self, free_qty):
+    def _woo_export_quantity(self, free_qty, *, allow_negative=False):
         """Quantity sent to WooCommerce. Odoo stock is never replaced by a Woo quantity."""
         self.ensure_one()
         qty = float(free_qty or 0.0)
@@ -427,6 +433,8 @@ class KitsWooVariantBinding(models.Model):
             qty = float(self.qty_sync_value or 0.0)
         elif self.qty_sync_rule == 'percentage':
             qty = qty * float(self.qty_sync_value or 0.0) / 100.0
+        if not allow_negative and qty < 0.0:
+            qty = 0.0
         if abs(qty - int(qty)) < 1e-9:
             return int(qty)
         return qty

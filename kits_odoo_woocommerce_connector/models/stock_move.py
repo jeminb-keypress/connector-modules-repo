@@ -14,17 +14,34 @@ class StockMove(models.Model):
 
         Odoo remains the quantity source of truth. Imported Woo orders only confirm
         sale orders; they do not invent stock moves here. Deliveries, returns, and
-        adjustments that change ``free_qty`` trigger a per-product export job.
+        adjustments that change stock in a store's stock location trigger a targeted
+        per-product export job. Imported Woo stock adjustments set
+        ``kits_woo_skip_stock_export`` in context so they never trigger export loops.
         """
         moves = super()._action_done(cancel_backorder=cancel_backorder)
-        self._woo_schedule_inventory_export_for_moves(moves)
+        if not self.env.context.get('kits_woo_skip_stock_export'):
+            self._woo_schedule_inventory_export_for_moves(moves)
         return moves
 
+    @staticmethod
+    def _woo_move_touches_location(move, location):
+        if not location:
+            return False
+        loc_path = location.parent_path or ''
+        for candidate in (move.location_id, move.location_dest_id):
+            if not candidate:
+                continue
+            if candidate == location:
+                return True
+            if loc_path and (candidate.parent_path or '').startswith(loc_path):
+                return True
+        return False
+
     def _woo_schedule_inventory_export_for_moves(self, moves):
-        products = moves.mapped('product_id').filtered(lambda p: p.is_storable)
-        if not products:
+        storable_moves = moves.filtered(lambda m: m.product_id and m.product_id.is_storable)
+        if not storable_moves:
             return
-        companies = products.mapped('company_id') | moves.mapped('company_id')
+        companies = storable_moves.mapped('product_id.company_id') | storable_moves.mapped('company_id')
         Instance = self.env['kits.woo.instance']
         domain = [
             ('platform_type', '=', 'woocommerce'),
@@ -34,9 +51,17 @@ class StockMove(models.Model):
         if companies:
             domain.append(('company_id', 'in', companies.ids or [self.env.company.id]))
         for instance in Instance.search(domain):
-            company_products = products.filtered(
-                lambda p, company=instance.company_id: not p.company_id or p.company_id == company
+            location = instance._woo_get_stock_location()
+            if not location:
+                continue
+            store_moves = storable_moves.filtered(
+                lambda m, loc=location, comp=instance.company_id: (
+                    (not m.company_id or m.company_id == comp)
+                    and (not m.product_id.company_id or m.product_id.company_id == comp)
+                    and self._woo_move_touches_location(m, loc)
+                )
             )
+            company_products = store_moves.mapped('product_id')
             if not company_products:
                 continue
             try:

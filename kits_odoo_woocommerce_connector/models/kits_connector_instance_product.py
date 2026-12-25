@@ -69,7 +69,9 @@ class KitsConnectorInstanceProduct(models.Model):
                 )) from exc
         return '; '.join(parts)
 
-    def _woo_prepare_product_payload_for_queue(self, woo_product, api):
+    def _woo_prepare_product_payload_for_queue(
+        self, woo_product, api, *, prefetched_variations=None,
+    ):
         """Attach variations for variable products. Raises if variation fetch fails."""
         self.ensure_one()
         product = dict(woo_product or {})
@@ -93,7 +95,11 @@ class KitsConnectorInstanceProduct(models.Model):
                     id=woo_id,
                 ))
             try:
-                variations = list(api.get_variations(woo_id))
+                variations = (
+                    list(prefetched_variations)
+                    if prefetched_variations is not None
+                    else list(api.get_variations(woo_id))
+                )
             except Exception as exc:  # noqa: BLE001
                 raise UserError(self.env._(
                     'Failed to fetch variations for WooCommerce product %(id)s: %(error)s',
@@ -364,6 +370,20 @@ class KitsConnectorInstanceProduct(models.Model):
         write_ctx = {'kits_woo_skip_dirty': True}
         if matched_template:
             template = matched_template
+            if ptype == 'variable' and (
+                any(not product for _row, product, _how in resolved)
+                or self._woo_template_needs_attribute_reconcile(template, woo_product)
+            ):
+                existing_tmpl_binding = self.env['kits.woo.product.binding']._find(
+                    self, external_id=woo_id,
+                ) or self.env['kits.woo.product.binding']._find(
+                    self, odoo_record_id=template.id,
+                )
+                if existing_tmpl_binding or self.woo_create_products:
+                    self._woo_import_variable_product(
+                        template, woo_product, existing_template=True,
+                    )
+                    self._woo_assign_created_variant_skus(template, woo_product, rows)
             for row, product, how in resolved:
                 if product and product.product_tmpl_id != template:
                     raise UserError(self.env._(
@@ -414,7 +434,13 @@ class KitsConnectorInstanceProduct(models.Model):
             variant = template.product_variant_ids.filtered(
                 lambda variant, sku=row['sku']: (variant.default_code or '') == sku
             )[:1]
-            if not variant and len(template.product_variant_ids) == 1 and len(rows) == 1:
+            if not variant and ptype == 'variable':
+                vbind = self.env['kits.woo.variant.binding']._find(
+                    self, external_id=row['external_id'],
+                )
+                if vbind and vbind.product_id in template.product_variant_ids:
+                    variant = vbind.product_id
+            if not variant and ptype != 'variable' and len(template.product_variant_ids) == 1 and len(rows) == 1:
                 variant = template.product_variant_id
                 if created and not variant.default_code:
                     variant.with_context(**write_ctx).write({'default_code': row['sku']})
@@ -679,23 +705,33 @@ class KitsConnectorInstanceProduct(models.Model):
     def _woo_assign_created_variant_skus(self, template, woo_product, rows):
         self.ensure_one()
         attr_value_map = {}
+        attr_id_value_map = {}
         for line in template.attribute_line_ids:
+            woo_attr = self.env['kits.woo.attribute']._find(
+                self, odoo_attribute_id=line.attribute_id.id,
+            )
+            woo_attr_ext = str(woo_attr.external_id) if woo_attr and woo_attr.external_id else False
             for ptav in line.product_template_value_ids:
-                attr_value_map[(
-                    line.attribute_id.name.strip().lower(),
-                    ptav.name.strip().lower(),
-                )] = ptav
+                val_key = ptav.name.strip().casefold()
+                attr_value_map[(line.attribute_id.name.strip().casefold(), val_key)] = ptav
+                if woo_attr_ext:
+                    attr_id_value_map[(woo_attr_ext, val_key)] = ptav
         for row in rows:
             combination = self.env['product.template.attribute.value']
             for attr in (row.get('payload') or {}).get('attributes') or []:
-                key = (
-                    (attr.get('name') or '').strip().lower(),
-                    (attr.get('option') or '').strip().lower(),
-                )
-                ptav = attr_value_map.get(key)
+                val_key = (attr.get('option') or '').strip().casefold()
+                ptav = None
+                if attr.get('id'):
+                    ptav = attr_id_value_map.get((str(attr['id']), val_key))
+                if not ptav:
+                    key = ((attr.get('name') or '').strip().casefold(), val_key)
+                    ptav = attr_value_map.get(key)
                 if ptav:
                     combination |= ptav
-            variant = template._get_variant_for_combination(combination) if combination else self.env['product.product']
+            variant = (
+                template._get_variant_for_combination(combination)
+                if combination else self.env['product.product']
+            )
             if variant and not variant.default_code:
                 variant.with_context(kits_woo_skip_dirty=True).write({'default_code': row['sku']})
 
@@ -1330,13 +1366,38 @@ class KitsConnectorInstanceProduct(models.Model):
                 found |= row
         return found
 
-    def _woo_import_variable_product(self, template, woo_product):
-        """Create attribute lines for a newly created variable product."""
+    def _woo_template_needs_attribute_reconcile(self, template, woo_product):
+        """Return True if a variable Woo product introduces a new attribute or option."""
+        existing_by_attr = {
+            line.attribute_id.name.strip().casefold(): {
+                val.name.strip().casefold() for val in line.value_ids
+            }
+            for line in template.attribute_line_ids
+        }
+        for woo_attr in woo_product.get('attributes') or []:
+            if not woo_attr.get('variation'):
+                continue
+            attr_name = (woo_attr.get('name') or '').strip().casefold()
+            if not attr_name:
+                continue
+            if attr_name not in existing_by_attr:
+                return True
+            existing_vals = existing_by_attr[attr_name]
+            for opt in woo_attr.get('options') or []:
+                opt_cf = (opt or '').strip().casefold()
+                if opt_cf and opt_cf not in existing_vals:
+                    return True
+        return False
+
+    def _woo_import_variable_product(self, template, woo_product, *, existing_template=False):
+        """Create or reconcile variation attribute lines on an Odoo template."""
         self.ensure_one()
         woo_attrs = woo_product.get('attributes') or []
+        Attribute = self.env['product.attribute']
+        Pav = self.env['product.attribute.value']
 
         attr_lines_cmds = []
-        attr_value_map = {}  # (attr_name.lower(), option.lower()) -> product.attribute.value
+        attr_value_map = {}  # (attr_name.casefold(), option.casefold()) -> product.attribute.value
         for woo_attr in woo_attrs:
             if not woo_attr.get('variation'):
                 continue
@@ -1348,11 +1409,12 @@ class KitsConnectorInstanceProduct(models.Model):
             if woo_attr_id:
                 attribute = self._woo_find_odoo('product.attribute', woo_attr_id)
             if not attribute:
-                attribute = self.env['product.attribute'].search(
-                    [('name', '=', attr_name)], limit=1,
+                attribute = (
+                    Attribute.search([('name', '=', attr_name)], limit=1)
+                    or Attribute.search([('name', '=ilike', attr_name)], limit=1)
                 )
             if not attribute:
-                attribute = self.env['product.attribute'].create({
+                attribute = Attribute.create({
                     'name': attr_name,
                     'create_variant': 'always',
                 })
@@ -1366,24 +1428,37 @@ class KitsConnectorInstanceProduct(models.Model):
                 option = (option or '').strip()
                 if not option:
                     continue
-                pav = self.env['product.attribute.value'].search([
-                    ('attribute_id', '=', attribute.id),
-                    ('name', '=', option),
-                ], limit=1)
+                pav = (
+                    Pav.search([
+                        ('attribute_id', '=', attribute.id),
+                        ('name', '=', option),
+                    ], limit=1)
+                    or Pav.search([
+                        ('attribute_id', '=', attribute.id),
+                        ('name', '=ilike', option),
+                    ], limit=1)
+                )
                 if not pav:
-                    pav = self.env['product.attribute.value'].create({
+                    pav = Pav.create({
                         'name': option,
                         'attribute_id': attribute.id,
                     })
-                # Product payloads expose option names only (no term ids).
-                # Catalog attribute import binds terms with attrId:termId later.
-                value_ids.append(pav.id)
-                attr_value_map[(attr_name.lower(), option.lower())] = pav
+                if pav.id not in value_ids:
+                    value_ids.append(pav.id)
+                attr_value_map[(attr_name.casefold(), option.casefold())] = pav
+            if not value_ids:
+                continue
             existing_line = template.attribute_line_ids.filtered(
                 lambda line, attribute=attribute: line.attribute_id == attribute
             )
             if existing_line:
-                existing_line.value_ids = [Command.set(value_ids)]
+                missing_vids = [
+                    vid for vid in value_ids if vid not in existing_line.value_ids.ids
+                ]
+                if missing_vids:
+                    existing_line.with_context(kits_woo_skip_dirty=True).write({
+                        'value_ids': [Command.link(vid) for vid in missing_vids],
+                    })
             else:
                 attr_lines_cmds.append(Command.create({
                     'attribute_id': attribute.id,
@@ -1570,11 +1645,30 @@ class KitsConnectorInstanceProduct(models.Model):
             leaf = existing
         return leaf
 
-    def _woo_prepare_product_binding_for_store(self, template):
+    @staticmethod
+    def _woo_category_chain_assignable(category):
+        """Return True when category and all its ancestors are active and not deleted."""
+        current = category
+        seen = set()
+        while current:
+            if current.id in seen:
+                return False
+            seen.add(current.id)
+            if not current.active or current.sync_state == 'deleted':
+                return False
+            current = current.parent_id
+        return bool(category)
+
+    def _woo_prepare_product_binding_for_store(
+        self, template, *, assign_pending_native_category=False,
+    ):
         """Create or reuse the store product note and initialize empty presentation fields.
 
-        Does not overwrite customized store titles/descriptions. Categories are only
-        assigned when a matching connector category is already exported.
+        Does not overwrite customized store titles/descriptions. When
+        ``assign_pending_native_category`` is True (product export with
+        ``basic_details``), an unexported mapped native category chain is also
+        attached to ``woo_category_ids`` so catalog prep can reconcile or create
+        it in WooCommerce automatically.
         """
         self.ensure_one()
         ProductBinding = self.env['kits.woo.product.binding']
@@ -1614,7 +1708,10 @@ class KitsConnectorInstanceProduct(models.Model):
 
         if not binding.woo_category_ids and template.categ_id:
             leaf = self._woo_map_native_category_to_store(template.categ_id)
-            if leaf and leaf._kits_is_exported():
+            if leaf and (
+                leaf._kits_is_exported()
+                or (assign_pending_native_category and self._woo_category_chain_assignable(leaf))
+            ):
                 binding.with_context(**write_ctx).write({
                     'woo_category_ids': [Command.set([leaf.id])],
                 })
@@ -1923,7 +2020,7 @@ class KitsConnectorInstanceProduct(models.Model):
             if binding.woo_tag_ids:
                 payload['tags'] = tag_payload
 
-        if is_variable and self._woo_update_group_includes(groups, 'attributes'):
+        if template.attribute_line_ids and self._woo_update_group_includes(groups, 'attributes'):
             payload['attributes'] = self._woo_export_attribute_payload(template)
 
         if self._woo_update_group_includes(groups, 'images'):
@@ -1972,8 +2069,12 @@ class KitsConnectorInstanceProduct(models.Model):
 
         # Once per store/job: sync remotes, export missing assigned cats/tags (+ parents).
         if templates:
+            groups = self._woo_normalize_update_groups(update_groups)
+            include_basic = groups is None or 'basic_details' in groups
             for template in templates:
-                self._woo_prepare_product_binding_for_store(template)
+                self._woo_prepare_product_binding_for_store(
+                    template, assign_pending_native_category=include_basic,
+                )
             try:
                 self._woo_prepare_catalog_for_product_export(
                     templates, job=job, update_groups=update_groups,
@@ -2145,17 +2246,36 @@ class KitsConnectorInstanceProduct(models.Model):
             )
         return result
 
-    def _woo_export_attribute_payload(self, template):
+    @staticmethod
+    def _woo_attribute_creates_variants(attribute):
+        """Return True when the Odoo attribute generates product variants."""
+        return (getattr(attribute, 'create_variant', 'always') or 'always') != 'no_variant'
+
+    def _woo_export_attribute_payload(
+        self, template, *, api=None, attr_cache=None, term_cache=None,
+    ):
+        self.ensure_one()
+        select_mode = (self.woo_attribute_type == 'select')
         attributes = []
         position = 0
         for line in template.attribute_line_ids:
-            attributes.append({
+            is_variation = self._woo_attribute_creates_variants(line.attribute_id)
+            entry = {
                 'name': line.attribute_id.name,
                 'visible': True,
-                'variation': True,
+                'variation': is_variation,
                 'options': line.value_ids.mapped('name'),
                 'position': position,
-            })
+            }
+            if select_mode:
+                woo_attr = self._woo_ensure_global_attribute_for_export(
+                    line.attribute_id, api=api, remote_cache=attr_cache,
+                )
+                self._woo_ensure_global_attribute_terms_for_export(
+                    woo_attr, line.value_ids, api=api, remote_terms_cache=term_cache,
+                )
+                entry['id'] = int(woo_attr.external_id)
+            attributes.append(entry)
             position += 1
         return attributes
 
@@ -2177,19 +2297,33 @@ class KitsConnectorInstanceProduct(models.Model):
 
     def _woo_export_variations(self, template, parent_woo_id, api, *, allow_recreate=False):
         self.ensure_one()
-        Binding = self._woo_binding()
+        select_mode = (self.woo_attribute_type == 'select')
+        WooAttribute = self.env['kits.woo.attribute']
         for variant in template.product_variant_ids:
             price = self._woo_get_export_price(variant)
             attributes = []
             for ptav in variant.product_template_attribute_value_ids:
-                attributes.append({
+                if not self._woo_attribute_creates_variants(ptav.attribute_id):
+                    continue
+                attr_entry = {
                     'name': ptav.attribute_id.name,
                     'option': ptav.name,
-                })
+                }
+                if select_mode:
+                    woo_attr = WooAttribute._find(
+                        self, odoo_attribute_id=ptav.attribute_id.id,
+                    )
+                    if woo_attr and str(woo_attr.external_id or '').isdigit():
+                        attr_entry['id'] = int(woo_attr.external_id)
+                attributes.append(attr_entry)
             payload = {
                 'regular_price': f'{price:.2f}',
                 'sku': variant.default_code or '',
-                'manage_stock': True,
+                'manage_stock': (
+                    bool(template.is_storable)
+                    if 'is_storable' in template._fields
+                    else True
+                ),
                 'attributes': attributes,
             }
             if variant.barcode:

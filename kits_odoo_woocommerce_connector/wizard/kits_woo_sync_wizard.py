@@ -34,6 +34,7 @@ class KitsWooSyncWizard(models.TransientModel):
             ('import_tags', 'Import Tags'),
             ('import_attributes', 'Import Attributes'),
             ('import_coupons', 'Import Coupons'),
+            ('import_stock', 'Import Stock'),
             ('map_products', 'Map Products using CSV/Excel'),
             ('export_shipment', 'Export Shipment Information / Update Order Status'),
             ('export_stock', 'Export Stock'),
@@ -120,7 +121,7 @@ class KitsWooSyncWizard(models.TransientModel):
         instance = self.instance_id
         require_wh = self.operation in (
             'import_unshipped_orders', 'import_shipped_orders', 'import_cancelled_orders',
-            'import_specific_orders', 'export_stock', 'export_shipment',
+            'import_specific_orders', 'import_stock', 'export_stock', 'export_shipment',
         )
         instance._ensure_woo_ready(require_warehouse=require_wh)
         if self.operation == 'map_products':
@@ -188,6 +189,8 @@ class KitsWooSyncWizard(models.TransientModel):
             return 'woo_import_attributes', name, {}
         if operation == 'import_coupons':
             return 'woo_import_coupons', name, {}
+        if operation == 'import_stock':
+            return 'woo_import_inventory', name, {}
         if operation == 'export_shipment':
             return 'woo_export_shipments', name, {}
         if operation == 'export_stock':

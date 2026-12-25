@@ -26,6 +26,11 @@ class KitsConnectorSyncJob(models.Model):
         self._woo_ensure_instance()
         return self.instance_id._woo_export_inventory(job=self)
 
+    def _run_woo_import_inventory(self):
+        self.ensure_one()
+        self._woo_ensure_instance()
+        return self.instance_id._woo_import_inventory(job=self)
+
     def _run_woo_import_customers(self):
         self.ensure_one()
         self._woo_ensure_instance()

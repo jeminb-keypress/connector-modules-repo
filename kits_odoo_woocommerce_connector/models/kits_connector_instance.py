@@ -129,6 +129,18 @@ class KitsWooInstance(models.Model):
         help='When no variant binding exists for this store, match an Odoo variant by SKU. '
              'Several matches are logged and the product import fails.',
     )
+    woo_attribute_type = fields.Selection(
+        selection=[
+            ('select', 'Select (Global WooCommerce Attributes)'),
+            ('text', 'Text (Product-Specific Custom Attributes)'),
+        ],
+        string='Attribute Export Type',
+        default='text',
+        required=True,
+        help='Select mode creates or reuses global WooCommerce attributes and terms '
+             'and links exported product attributes to their global ID. '
+             'Text mode exports product-specific custom attributes without creating global attributes.',
+    )
     woo_create_products = fields.Boolean(
         string='Automatically Create Products',
         default=False,
@@ -186,7 +198,51 @@ class KitsWooInstance(models.Model):
     woo_auto_export_stock = fields.Boolean(
         string='Auto Export Inventory',
         default=False,
-        help='When enabled, the scheduled cron enqueues inventory export jobs for this store.',
+        help='When enabled, stock moves in the store location and the scheduled cron '
+             'enqueue inventory export jobs for this store.',
+    )
+    woo_stock_location_id = fields.Many2one(
+        'stock.location',
+        string='Stock Location',
+        check_company=True,
+        domain="[('usage', '=', 'internal'), ('company_id', 'in', [False, company_id])]",
+        help='Optional internal location for WooCommerce stock export and import. '
+             'When empty, defaults to the selected warehouse stock location.',
+    )
+    woo_stock_field = fields.Selection(
+        selection=[
+            ('free_qty', 'Free Quantity (Available - Reserved)'),
+            ('qty_available', 'On Hand Quantity'),
+        ],
+        string='Export Quantity Source',
+        default='free_qty',
+        required=True,
+        help='Odoo quantity field exported to WooCommerce. Defaults to Free Quantity.',
+    )
+    woo_allow_negative_stock = fields.Boolean(
+        string='Allow Negative Stock',
+        default=False,
+        help='When disabled (default), negative stock quantities are clamped to 0 '
+             'during export and import.',
+    )
+    woo_auto_import_stock = fields.Boolean(
+        string='Auto Import Stock',
+        default=False,
+        help='Disabled by default so Odoo remains the stock source of truth. '
+             'When enabled, the scheduled cron enqueues WooCommerce → Odoo stock import jobs.',
+    )
+    woo_validate_stock_adjustment = fields.Boolean(
+        string='Auto-Apply Stock Adjustments',
+        default=True,
+        help='When enabled (default), imported WooCommerce stock quantities are applied '
+             'immediately as Odoo inventory adjustments. Disable to leave draft counts '
+             'on stock quants for manual review.',
+    )
+    woo_webhook_import_stock = fields.Boolean(
+        string='Import Stock via Product Webhooks',
+        default=False,
+        help='Disabled by default so ordinary product webhooks do not overwrite Odoo stock. '
+             'When enabled, product webhooks also reconcile matching product stock.',
     )
     woo_auto_export_products = fields.Boolean(
         string='Auto Export Products',
@@ -219,6 +275,9 @@ class KitsWooInstance(models.Model):
     )
     woo_last_stock_sync = fields.Datetime(
         string='Inventory', readonly=True, copy=False,
+    )
+    woo_last_stock_import = fields.Datetime(
+        string='Stock Import', readonly=True, copy=False,
     )
     woo_order_import_failures = fields.Json(
         string='Pending Failed Order IDs',
@@ -623,6 +682,16 @@ class KitsWooInstance(models.Model):
             )
         return self._woo_notify(self.env._('Inventory export job(s) queued.'))
 
+    def action_woo_import_inventory(self):
+        self._ensure_woo_ready(require_warehouse=True)
+        for instance in self:
+            instance.action_create_sync_job(
+                'woo_import_inventory',
+                name=self.env._('WooCommerce: Import Stock (%s)', instance.name),
+                payload={},
+            )
+        return self._woo_notify(self.env._('Stock import job(s) queued.'))
+
     def action_woo_import_customers(self):
         self._ensure_woo_ready()
         for instance in self:
@@ -661,6 +730,18 @@ class KitsWooInstance(models.Model):
             [('company_id', '=', self.company_id.id)],
             limit=1,
         )
+
+    def _woo_get_stock_location(self):
+        """Return the internal stock location scoped to this WooCommerce store.
+
+        Uses ``woo_stock_location_id`` when explicitly configured; otherwise falls
+        back to the store warehouse's ``lot_stock_id``.
+        """
+        self.ensure_one()
+        if self.woo_stock_location_id:
+            return self.woo_stock_location_id
+        warehouse = self._woo_get_warehouse()
+        return warehouse.lot_stock_id if warehouse else self.env['stock.location']
 
     def _woo_notify(self, message, *, notify_type='success', sticky=False):
         return {
@@ -1070,7 +1151,7 @@ class KitsWooInstance(models.Model):
             ('woo_auto_export_stock', '=', True),
         ])
         for instance in stock_instances:
-            if not instance._woo_get_warehouse():
+            if not instance._woo_get_stock_location():
                 continue
             # Recovery: only re-export bindings that are not_synced/error.
             # Event-driven jobs already cover fresh changes; this catches leftovers.
@@ -1084,6 +1165,7 @@ class KitsWooInstance(models.Model):
             dirty = self.env['kits.woo.variant.binding'].search_count([
                 ('instance_id', '=', instance.id),
                 ('active', '=', True),
+                ('skip_stock_sync', '=', False),
                 ('sync_state', 'in', ('not_synced', 'error')),
             ])
             if dirty:
@@ -1095,6 +1177,30 @@ class KitsWooInstance(models.Model):
                     payload={'recovery_only': True, 'full': True, 'automatic': True},
                     priority=15,
                 )
+
+        stock_import_instances = self.search([
+            ('platform_type', '=', 'woocommerce'),
+            ('active', '=', True),
+            ('woo_auto_import_stock', '=', True),
+        ])
+        for instance in stock_import_instances:
+            if not instance._woo_get_stock_location():
+                continue
+            pending_import = self.env['kits.connector.sync.job'].search_count([
+                ('instance_id', '=', instance._kits_instance_ref()),
+                ('job_type', '=', 'woo_import_inventory'),
+                ('state', 'in', ('pending', 'running')),
+            ])
+            if pending_import:
+                continue
+            instance.action_create_sync_job(
+                'woo_import_inventory',
+                name=self.env._(
+                    'WooCommerce: Scheduled Stock Import (%s)', instance.name,
+                ),
+                payload={'automatic': True},
+                priority=15,
+            )
         return True
 
     def action_woo_open_sync_wizard(self):

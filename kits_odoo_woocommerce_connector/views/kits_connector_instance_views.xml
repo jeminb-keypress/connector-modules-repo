@@ -197,6 +197,7 @@
                             <field name="woo_default_product_categ_id"/>
                             <field name="woo_create_products"/>
                             <field name="woo_match_by_sku"/>
+                            <field name="woo_attribute_type"/>
                         </group>
                         <group string="Orders &amp; Automation">
                             <field name="woo_allow_unmapped_order_lines"/>
@@ -205,7 +206,15 @@
                             <field name="woo_auto_import_orders"/>
                             <field name="woo_auto_import_products"/>
                             <field name="woo_auto_export_products"/>
+                        </group>
+                        <group string="Stock Synchronization" name="woo_stock_settings">
+                            <field name="woo_stock_location_id"/>
+                            <field name="woo_stock_field"/>
+                            <field name="woo_allow_negative_stock"/>
                             <field name="woo_auto_export_stock"/>
+                            <field name="woo_auto_import_stock"/>
+                            <field name="woo_validate_stock_adjustment"/>
+                            <field name="woo_webhook_import_stock"/>
                         </group>
                     </group>
                     <group string="Extra Field Mapping" name="woo_product_field_mapping">
@@ -231,6 +240,7 @@
                             <field name="woo_last_customer_sync"/>
                             <field name="woo_last_order_sync"/>
                             <field name="woo_last_stock_sync"/>
+                            <field name="woo_last_stock_import"/>
                             <field name="woo_last_catalog_sync"/>
                             <field name="woo_last_coupon_sync"/>
                         </group>

@@ -127,6 +127,11 @@ class WooCommerceAPI:
     def get_variations(self, product_id: int, **params) -> Iterator[dict]:
         return self.iter_records(f'/products/{int(product_id)}/variations', params=params)
 
+    def get_variation(self, product_id: int, variation_id: int) -> dict:
+        return self.request_json(
+            'GET', f'/products/{int(product_id)}/variations/{int(variation_id)}',
+        ) or {}
+
     def create_variation(self, product_id: int, payload: dict) -> dict:
         return self.request_json(
             'POST', f'/products/{int(product_id)}/variations', json_body=payload,

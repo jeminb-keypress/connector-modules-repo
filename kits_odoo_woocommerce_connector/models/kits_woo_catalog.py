@@ -96,8 +96,15 @@ class KitsWooCatalogExportMixin(models.AbstractModel):
         return result
 
     @api.model
-    def _kits_assert_unique_name_slug(self, *, instance, name, slug, exclude_id=False):
-        """Reject duplicate name/slug within one store (case-insensitive)."""
+    def _kits_assert_unique_name_slug(
+        self, *, instance, name, slug, exclude_id=False, parent_id=None,
+    ):
+        """Reject duplicate name/slug within one store (case-insensitive).
+
+        Slug is unique across the store. For hierarchical models (categories),
+        name uniqueness is scoped to ``(instance_id, parent_id)`` so distinct
+        branches can share a child name (e.g. Men/Shoes and Women/Shoes).
+        """
         if not instance:
             raise ValidationError(self.env._('A WooCommerce store is required.'))
         name_key = _kits_norm_key(name)
@@ -107,9 +114,15 @@ class KitsWooCatalogExportMixin(models.AbstractModel):
         domain = [('instance_id', '=', instance.id)]
         if exclude_id:
             domain.append(('id', '!=', exclude_id))
+        has_parent = 'parent_id' in self._fields
+        target_parent_id = parent_id or False
         siblings = self.with_context(active_test=False).search(domain)
         for row in siblings:
-            if _kits_norm_key(row.name) == name_key:
+            same_scope = (
+                (row.parent_id.id or False) == target_parent_id
+                if has_parent else True
+            )
+            if same_scope and _kits_norm_key(row.name) == name_key:
                 raise ValidationError(self.env._(
                     'A %(model)s named "%(name)s" already exists on store "%(store)s".',
                     model=self._description,
@@ -246,6 +259,7 @@ class KitsWooCategory(models.Model):
                 instance=instance,
                 name=vals.get('name'),
                 slug=vals.get('slug'),
+                parent_id=vals.get('parent_id') or False,
             )
             vals.setdefault('sync_state', 'synced' if vals.get('external_id') else 'not_synced')
         return super().create(vals_list)
@@ -261,6 +275,9 @@ class KitsWooCategory(models.Model):
         for category in self:
             name = vals['name'] if 'name' in vals else category.name
             slug = vals['slug'] if 'slug' in vals else category.slug
+            parent_id = (
+                vals['parent_id'] if 'parent_id' in vals else category.parent_id.id
+            ) or False
             instance = (
                 self.env['kits.woo.instance'].browse(vals['instance_id'])
                 if vals.get('instance_id') else category.instance_id
@@ -270,6 +287,7 @@ class KitsWooCategory(models.Model):
                 name=name,
                 slug=slug,
                 exclude_id=category.id,
+                parent_id=parent_id,
             )
         return super().write(vals)
 
@@ -292,8 +310,8 @@ class KitsWooCategory(models.Model):
                     ancestor = ancestor.parent_id
 
     @api.model
-    def _find(self, instance, *, external_id=False, slug=False):
-        """Match a store-local category by Woo external id, then slug."""
+    def _find(self, instance, *, external_id=False, slug=False, name=False, parent_id=None):
+        """Match a store-local category by Woo external id, then slug, then name+parent."""
         if not instance:
             return self.browse()
         domain = [('instance_id', '=', instance.id)]
@@ -317,6 +335,31 @@ class KitsWooCategory(models.Model):
                 if not pending:
                     pending = row
             return pending
+        if name:
+            name_key = _kits_norm_key(name)
+            if not name_key:
+                return self.browse()
+            matches = []
+            for row in self.with_context(active_test=False).search(domain):
+                if _kits_norm_key(row.name) != name_key:
+                    continue
+                if parent_id is not None and (row.parent_id.id or False) != (parent_id or False):
+                    continue
+                matches.append(row)
+            if not matches:
+                return self.browse()
+            pending_matches = [
+                row for row in matches if not _kits_norm_external_id(row.external_id)
+            ]
+            # When parent_id is unknown (e.g. incomplete product payload), avoid
+            # guessing across multiple distinct branches with the same name.
+            if parent_id is None and len(pending_matches) > 1:
+                return self.browse()
+            if pending_matches:
+                return pending_matches[0]
+            if parent_id is None and len(matches) > 1:
+                return self.browse()
+            return matches[0]
         return self.browse()
 
     def _kits_is_exported(self):
@@ -520,12 +563,18 @@ class KitsWooAttribute(models.Model):
         return super().create(vals_list)
 
     @api.model
-    def _find(self, instance, *, external_id=False, name=False):
+    def _find(
+        self, instance, *, external_id=False, name=False, slug=False, odoo_attribute_id=False,
+    ):
         if not instance:
             return self.browse()
         domain = [('instance_id', '=', instance.id)]
         if external_id:
             domain.append(('external_id', '=', str(external_id)))
+        elif odoo_attribute_id:
+            domain.append(('odoo_attribute_id', '=', int(odoo_attribute_id)))
+        elif slug:
+            domain.append(('slug', '=', (slug or '').strip()))
         elif name:
             domain.append(('name', '=', (name or '').strip()))
         else:
@@ -604,7 +653,10 @@ class KitsWooAttributeTerm(models.Model):
                 ))
 
     @api.model
-    def _find(self, instance, *, attribute=False, external_id=False, name=False):
+    def _find(
+        self, instance, *, attribute=False, external_id=False, name=False,
+        odoo_attribute_value_id=False,
+    ):
         if not instance:
             return self.browse()
         domain = [('instance_id', '=', instance.id)]
@@ -612,6 +664,8 @@ class KitsWooAttributeTerm(models.Model):
             domain.append(('attribute_id', '=', attribute.id))
         if external_id:
             domain.append(('external_id', '=', str(external_id)))
+        elif odoo_attribute_value_id:
+            domain.append(('odoo_attribute_value_id', '=', int(odoo_attribute_value_id)))
         elif name:
             domain.append(('name', '=', (name or '').strip()))
         else:

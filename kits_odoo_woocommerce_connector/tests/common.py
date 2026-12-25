@@ -37,12 +37,32 @@ class WooConnectorCommon(TransactionCase):
 
     @staticmethod
     def _stub_catalog_api(api):
-        """Ensure product-import catalog prerequisites iterate empty lists."""
+        """Ensure product-import/export catalog prerequisites have safe defaults."""
         if not getattr(api, '_kits_catalog_stubbed', False):
             api.get_categories.side_effect = lambda **_kw: iter([])
             api.get_tags.side_effect = lambda **_kw: iter([])
             api.get_attributes.side_effect = lambda **_kw: iter([])
             api.get_attribute_terms.side_effect = lambda *_a, **_kw: iter([])
+            create_cat = getattr(api, 'create_category', None)
+            if (
+                isinstance(create_cat, MagicMock)
+                and create_cat.side_effect is None
+                and isinstance(create_cat.return_value, MagicMock)
+            ):
+                counter = {'next_id': 90000}
+
+                def _default_create_category(payload):
+                    counter['next_id'] += 1
+                    cid = counter['next_id']
+                    raw = (payload.get('name') or f'cat-{cid}').strip().lower().replace(' ', '-')
+                    return {
+                        'id': cid,
+                        'name': payload.get('name') or f'Cat {cid}',
+                        'slug': payload.get('slug') or f'{raw}-{cid}',
+                        'parent': payload.get('parent') or 0,
+                    }
+
+                create_cat.side_effect = _default_create_category
             api._kits_catalog_stubbed = True
         return api
 
